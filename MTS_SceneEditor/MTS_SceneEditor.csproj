@@ -1,0 +1,54 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <AssemblyName>MTS_SceneEditor</AssemblyName>
+    <Version>1.0.0</Version>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>7.3</LangVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Те же ссылки на локальные DLL из папки с игрой, что и в MTSMOD.csproj -->
+    <!-- Проверьте, что пути ниже совпадают с вашей установкой игры -->
+    <Reference Include="BepInEx">
+      <HintPath>C:\Games\Micro-Transport Project\MTS\BepInEx\core\BepInEx.dll</HintPath>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>C:\Games\Micro-Transport Project\MTS\BepInEx\core\0Harmony.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine">
+      <HintPath>C:\Games\Micro-Transport Project\MTS\MTS_Data\Managed\UnityEngine.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>C:\Games\Micro-Transport Project\MTS\MTS_Data\Managed\UnityEngine.CoreModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.AssetBundleModule">
+      <HintPath>C:\Games\Micro-Transport Project\MTS\MTS_Data\Managed\UnityEngine.AssetBundleModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.InputLegacyModule">
+      <HintPath>C:\Games\Micro-Transport Project\MTS\MTS_Data\Managed\UnityEngine.InputLegacyModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.IMGUIModule">
+      <HintPath>C:\Games\Micro-Transport Project\MTS\MTS_Data\Managed\UnityEngine.IMGUIModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.ImageConversionModule">
+      <HintPath>C:\Games\Micro-Transport Project\MTS\MTS_Data\Managed\UnityEngine.ImageConversionModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.JsonSerializeModule">
+      <HintPath>C:\Games\Micro-Transport Project\MTS\MTS_Data\Managed\UnityEngine.JsonSerializeModule.dll</HintPath>
+    </Reference>
+    <Reference Include="Assembly-CSharp">
+      <HintPath>C:\Games\Micro-Transport Project\MTS\MTS_Data\Managed\Assembly-CSharp.dll</HintPath>
+    </Reference>
+    <!-- Доп. модули из той же папки MTS_Data\Managed для коллайдеров, raycast, звука и стилей IMGUI -->
+    <Reference Include="UnityEngine.PhysicsModule">
+      <HintPath>C:\Games\Micro-Transport Project\MTS\MTS_Data\Managed\UnityEngine.PhysicsModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.AudioModule">
+      <HintPath>C:\Games\Micro-Transport Project\MTS\MTS_Data\Managed\UnityEngine.AudioModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.TextRenderingModule">
+      <HintPath>C:\Games\Micro-Transport Project\MTS\MTS_Data\Managed\UnityEngine.TextRenderingModule.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+</Project>
