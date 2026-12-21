@@ -2455,8 +2455,8 @@ namespace MTS_SceneEditor
             {
                 if (GUILayout.Button("◫ Показать скрытые объекты (" + hiddenCount + ")", GUILayout.Height(24f)))
                 {
-                    int shown = _host.ShowHiddenNativeObjects();
-                    SetStatus("Показано скрытых объектов: " + shown);
+                    int shownHidden = _host.ShowHiddenNativeObjects();
+                    SetStatus("Показано скрытых объектов: " + shownHidden);
                 }
                 GUILayout.Space(6f);
             }
