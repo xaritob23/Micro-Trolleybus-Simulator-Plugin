@@ -1654,7 +1654,7 @@ namespace MTS_CustomTrolley
         //           Для корректной работы заменяем шейдер на Standard (cutout).
         // Transparent — полноценное альфа-смешивание: видно объекты за поверхностью.
         //               Для корректной работы заменяем шейдер на Standard (transparent).
-        private static void ApplyAlphaModeMaterial(Material mat, AlphaMode mode, float cutoff)
+        private void ApplyAlphaModeMaterial(Material mat, AlphaMode mode, float cutoff)
         {
             if (mat == null) return;
 
