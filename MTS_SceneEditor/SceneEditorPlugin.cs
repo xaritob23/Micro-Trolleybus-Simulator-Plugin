@@ -55,6 +55,9 @@ namespace MTS_SceneEditor
         private Vector2 _scrollObjPicker;
         private readonly Dictionary<string, string> _numBuf = new Dictionary<string, string>();
         private string _lastBufFocus = "";
+        // Идёт ли ввод текста в поле IMGUI (только тогда хоткеи Ctrl+Z/X/C/V молчат).
+        private bool _textInputActive;
+        private string _lastKsDiagPath = "";
 
         // 3-осевой гизмо в стиле Blender (X красный / Y зелёный / Z синий)
         private readonly TransformGizmo _gizmo = new TransformGizmo();
@@ -270,6 +273,12 @@ namespace MTS_SceneEditor
             SetStatus(_host.LastStatus);
         }
 
+        // Ввод текста только при фокусе в ИМЕНОВАННОМ текстовом поле, а не после любого клика.
+        private bool IsTypingInField()
+        {
+            return _windowOpen && GUIUtility.keyboardControl != 0 && !string.IsNullOrEmpty(GUI.GetNameOfFocusedControl());
+        }
+
         private bool IsMouseOverUi()
         {
             Vector2 guiMouse = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y);
@@ -352,7 +361,7 @@ namespace MTS_SceneEditor
             }
 
             // Движение камеры: при зажатой ПКМ всегда, иначе если не вводится текст в поле UI
-            if (rmb || GUIUtility.keyboardControl == 0)
+            if (rmb || !IsTypingInField())
             {
                 float mult = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift) ? 3f : 1f;
                 Vector3 move = Vector3.zero;
@@ -381,18 +390,27 @@ namespace MTS_SceneEditor
         private void UpdateEditorHotkeys()
         {
             bool ctrl = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
-            bool typing = GUIUtility.keyboardControl != 0;
+            // «Печатаем» только когда фокус реально в текстовом поле (у него есть имя),
+            // а не после любого клика по кнопке/скроллу (GUIUtility.keyboardControl остаётся ненулевым).
+            bool typing = _textInputActive;
             if (ctrl && Input.GetKeyDown(KeyCode.S))
             {
                 SaveActiveScene();
             }
-            if (ctrl && !typing && Input.GetKeyDown(KeyCode.Z) && SceneStorage.CanUndo)
+            if (ctrl && !typing && Input.GetKeyDown(KeyCode.Z))
             {
-                SceneData prev = SceneStorage.PopUndo();
-                if (prev != null)
+                if (SceneStorage.CanUndo)
                 {
-                    ApplyRestoredData(prev);
-                    SetStatus("Отмена (Undo) выполнена.");
+                    SceneData prev = SceneStorage.PopUndo();
+                    if (prev != null)
+                    {
+                        ApplyRestoredData(prev);
+                        SetStatus("Отмена (Undo) выполнена.");
+                    }
+                }
+                else
+                {
+                    SetStatus("Отменять нечего (Ctrl+Z).");
                 }
             }
             // Буфер обмена: C — копировать, V — вставить, X — вырезать, D — дублировать
@@ -403,7 +421,7 @@ namespace MTS_SceneEditor
                 else if (Input.GetKeyDown(KeyCode.X)) CutSelectedToClipboard(_host.ActiveSceneData);
                 else if (Input.GetKeyDown(KeyCode.D)) DuplicateSelected(_host.ActiveSceneData);
             }
-            if (Input.GetKeyDown(KeyCode.Delete) && GUIUtility.keyboardControl == 0)
+            if (Input.GetKeyDown(KeyCode.Delete) && !typing)
             {
                 DeleteSelected();
             }
@@ -415,7 +433,7 @@ namespace MTS_SceneEditor
             }
 
             // Хоткеи режимов гизмо (как в Blender: G = Move, R = Rotate; 1/2/3/4 = Move/Rotate/Scale/All)
-            if (!Input.GetMouseButton(1) && GUIUtility.keyboardControl == 0)
+            if (!Input.GetMouseButton(1) && !typing)
             {
                 if (Input.GetKeyDown(KeyCode.Alpha1) || Input.GetKeyDown(KeyCode.G))
                 {
@@ -1194,11 +1212,28 @@ namespace MTS_SceneEditor
         private void CutSelectedToClipboard(SceneData data)
         {
             if (data == null || _selKind == EntityKind.None) return;
+            // Родный объект сцены (здание, опора, дерево...): Ctrl+X скрывает его так же, как Del.
+            // Раньше такие объекты «не вырезались» — клавиша молча ничего не делала.
+            if (_selKind == EntityKind.NativeObject)
+            {
+                if (_selectedNative != null && _host != null)
+                {
+                    SceneStorage.PushUndo(data);
+                    _host.HideNativeObject(_selectedNative);
+                    SelectEntity(EntityKind.None, "", -1);
+                    SetStatus("Объект сцены скрыт (Ctrl+X). Ctrl+Z — вернуть.");
+                }
+                else
+                {
+                    SetStatus("Родный объект уже скрыт.");
+                }
+                return;
+            }
             if (_selKind != EntityKind.WirePath && _selKind != EntityKind.WireNode && _selKind != EntityKind.RoadPath &&
                 _selKind != EntityKind.RoadSlab && _selKind != EntityKind.SceneObject && _selKind != EntityKind.Stop &&
                 _selKind != EntityKind.RouteWaypoint && _selKind != EntityKind.WireSwitch)
             {
-                SetStatus("Вырезать можно провод КС, дорогу, плиту, объект, остановку, маршрут или стрелку.");
+                SetStatus("Вырезать можно провод КС, дорогу, плиту, объект, остановку, маршрут, стрелку или родный объект сцены.");
                 return;
             }
             CopySelectedToClipboard(data);
@@ -1254,9 +1289,10 @@ namespace MTS_SceneEditor
             {
                 if (_selectedNative != null && _host != null)
                 {
+                    SceneStorage.PushUndo(data);
                     _host.HideNativeObject(_selectedNative);
                     SelectEntity(EntityKind.None, "", -1);
-                    SetStatus("Объект скрыт и сохранён в сцену.");
+                    SetStatus("Объект скрыт и сохранён в сцену. Ctrl+Z — вернуть.");
                 }
                 return;
             }
@@ -1346,6 +1382,15 @@ namespace MTS_SceneEditor
         {
             if (_host == null) return;
             InitStyles();
+            // Клик в 3D-мир (вне окна редактора) снимает фокус с текстовых полей — иначе после
+            // правки числа в поле Ctrl+Z/Ctrl+X продолжали бы считаться «вводом текста».
+            if (_windowOpen && (Input.GetMouseButtonDown(0) || Input.GetMouseButtonDown(1)))
+            {
+                Vector2 guiMouseNow = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y);
+                if (!_windowRect.Contains(guiMouseNow)) GUI.FocusControl(null);
+            }
+            // Отслеживаем, реально ли фокус в текстовом поле (у полей есть имена через SetNextControlName).
+            _textInputActive = IsTypingInField();
 
             // Лаунчер карт прямо в главном меню игры (друг запускает карту в 1 клик, минуя редактор!)
             int activeIdx = SceneManager.GetActiveScene().buildIndex;
@@ -1619,6 +1664,7 @@ namespace MTS_SceneEditor
             GUILayout.Label("Создать новую сцену:", _headerStyle);
             GUILayout.BeginHorizontal();
             GUILayout.Label("Имя:", GUILayout.Width(42f));
+            GUI.SetNextControlName("tf_newscenename");
             _newSceneName = GUILayout.TextField(_newSceneName);
             GUILayout.EndHorizontal();
             GUILayout.BeginHorizontal();
@@ -2017,6 +2063,7 @@ namespace MTS_SceneEditor
 
                     GUILayout.BeginHorizontal();
                     GUILayout.Label("OBJ:", GUILayout.Width(36f));
+                    GUI.SetNextControlName("tf_objmodel");
                     _placeObjModel = GUILayout.TextField(_placeObjModel);
                     GUILayout.EndHorizontal();
 
@@ -2043,6 +2090,7 @@ namespace MTS_SceneEditor
 
                     GUILayout.BeginHorizontal();
                     GUILayout.Label("PNG:", GUILayout.Width(36f));
+                    GUI.SetNextControlName("tf_objtex");
                     _placeObjTex = GUILayout.TextField(_placeObjTex);
                     if (GUILayout.Button("✕", GUILayout.Width(26f))) _placeObjTex = "";
                     GUILayout.EndHorizontal();
@@ -2737,8 +2785,25 @@ namespace MTS_SceneEditor
                     _host.ResetAndReimportOldCityWires();
                     SetStatus("Перезагрузка _OldCity и чистая пересборка КС... (лог в BepInEx/LogOutput.log)");
                 }
+                if (GUILayout.Button("⤓ Диагностика КС в файл", GUILayout.Height(24f)))
+                {
+                    _lastKsDiagPath = _host.WriteKsDiagFile(data, true);
+                    if (!string.IsNullOrEmpty(_lastKsDiagPath))
+                        SetStatus("Диагностика КС сохранена: " + _lastKsDiagPath);
+                    else
+                        SetStatus("Не удалось записать файл диагностики КС (см. LogOutput.log).");
+                }
                 GUILayout.EndHorizontal();
                 GUILayout.Label("КС-конвертер: v" + data.wireGenVersion + " (линий: " + data.wirePaths.Count + ")", _subStyle);
+                if (!string.IsNullOrEmpty(_lastKsDiagPath))
+                {
+                    GUILayout.Label("Файл диагностики: " + _lastKsDiagPath, _subStyle);
+                    if (GUILayout.Button("📂 Открыть папку сцены", GUILayout.Height(22f)))
+                    {
+                        string folder = SceneStorage.GetSceneFolder(_host.ActiveSceneData != null ? _host.ActiveSceneData.name : "");
+                        SceneStorage.OpenFolder(folder);
+                    }
+                }
                 GUILayout.Space(6f);
             }
 
@@ -2889,6 +2954,7 @@ namespace MTS_SceneEditor
         {
             GUILayout.BeginHorizontal();
             GUILayout.Label(label, GUILayout.Width(100f));
+            GUI.SetNextControlName("tr_" + (label ?? ""));
             string v = GUILayout.TextField(value ?? "");
             GUILayout.EndHorizontal();
             return v;
