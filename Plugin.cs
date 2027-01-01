@@ -1586,6 +1586,26 @@ namespace MTS_CustomTrolley
             if (!t.LoadImage(bytes)) throw new Exception("Не удалось прочитать текстуру " + path);
             t.name = Path.GetFileName(path);
             textureCache[path] = t;
+            
+            // Логируем информацию о текстуре
+            Logger.LogInfo($"[Texture] Загружена: {Path.GetFileName(path)}, размер={t.width}x{t.height}, формат={t.format}, mipmaps={t.mipmapCount}");
+            
+            // Проверяем есть ли альфа-канал (выборочно, первые 1000 пикселей)
+            if (t.width > 0 && t.height > 0)
+            {
+                bool hasAlpha = false;
+                Color[] pixels = t.GetPixels(0, 0, Mathf.Min(t.width, 100), Mathf.Min(t.height, 10));
+                foreach (Color c in pixels)
+                {
+                    if (c.a < 0.95f)
+                    {
+                        hasAlpha = true;
+                        break;
+                    }
+                }
+                Logger.LogInfo($"[Texture] Альфа-канал: {(hasAlpha ? "ОБНАРУЖЕН (прозрачные пиксели есть)" : "не обнаружен (все пиксели непрозрачные)")}");
+            }
+            
             return t;
         }
 
@@ -1638,6 +1658,10 @@ namespace MTS_CustomTrolley
         {
             if (mat == null) return;
 
+            // Логируем начальное состояние
+            string originalShader = mat.shader != null ? mat.shader.name : "null";
+            Logger.LogInfo($"[AlphaMode] Применяем режим {mode}, cutoff={cutoff:F2}, оригинальный шейдер: {originalShader}");
+
             // Сброс: отключаем все альфа-ключевые слова
             mat.DisableKeyword("_ALPHATEST_ON");
             mat.DisableKeyword("_ALPHABLEND_ON");
@@ -1650,6 +1674,7 @@ namespace MTS_CustomTrolley
                     // Ничего не меняем, пусть остаётся как есть
                     mat.renderQueue = -1;
                     mat.SetOverrideTag("RenderType", "");
+                    Logger.LogInfo($"[AlphaMode] Opaque режим — оставляем шейдер {originalShader}");
                     break;
 
                 case AlphaMode.Cutout:
@@ -1657,7 +1682,30 @@ namespace MTS_CustomTrolley
                     // Standard шейдер гарантированно поддерживает альфа-вырезание
                     {
                         Shader std = Shader.Find("Standard");
-                        if (std != null) mat.shader = std;
+                        Logger.LogInfo($"[AlphaMode] Ищем Standard шейдер: {(std != null ? "НАЙДЕН" : "НЕ НАЙДЕН")}");
+                        
+                        // Пробуем несколько шейдеров по порядку
+                        string[] shaderNames = { "Standard", "Legacy Shaders/Transparent/Cutout/Diffuse", "Legacy Shaders/Transparent/Diffuse" };
+                        bool shaderSet = false;
+                        
+                        foreach (string shaderName in shaderNames)
+                        {
+                            Shader s = Shader.Find(shaderName);
+                            Logger.LogInfo($"[AlphaMode]   Пробуем '{shaderName}': {(s != null ? "НАЙДЕН" : "не найден")}");
+                            if (s != null)
+                            {
+                                mat.shader = s;
+                                shaderSet = true;
+                                Logger.LogInfo($"[AlphaMode]   Установлен шейдер: {s.name}");
+                                break;
+                            }
+                        }
+                        
+                        if (!shaderSet)
+                        {
+                            Logger.LogWarning($"[AlphaMode] ВНИМАНИЕ: Не удалось найти подходящий шейдер! Оставляем {originalShader}");
+                        }
+                        
                         mat.EnableKeyword("_ALPHATEST_ON");
                         mat.SetFloat("_Mode", 1f);
                         mat.SetFloat("_Cutoff", Mathf.Clamp(cutoff, 0.01f, 0.99f));
@@ -1666,6 +1714,7 @@ namespace MTS_CustomTrolley
                         mat.SetFloat("_ZWrite", 1f);
                         mat.SetFloat("_SrcBlend", (float)UnityEngine.Rendering.BlendMode.One);
                         mat.SetFloat("_DstBlend", (float)UnityEngine.Rendering.BlendMode.Zero);
+                        Logger.LogInfo($"[AlphaMode] Cutout: _Mode=1, _Cutoff={cutoff:F2}, renderQueue=2450");
                     }
                     break;
 
@@ -1674,7 +1723,30 @@ namespace MTS_CustomTrolley
                     // Позволяет видеть объекты за полупрозрачной поверхностью
                     {
                         Shader std = Shader.Find("Standard");
-                        if (std != null) mat.shader = std;
+                        Logger.LogInfo($"[AlphaMode] Ищем Standard шейдер: {(std != null ? "НАЙДЕН" : "НЕ НАЙДЕН")}");
+                        
+                        // Пробуем несколько шейдеров по порядку
+                        string[] shaderNames = { "Standard", "Legacy Shaders/Transparent/Diffuse" };
+                        bool shaderSet = false;
+                        
+                        foreach (string shaderName in shaderNames)
+                        {
+                            Shader s = Shader.Find(shaderName);
+                            Logger.LogInfo($"[AlphaMode]   Пробуем '{shaderName}': {(s != null ? "НАЙДЕН" : "не найден")}");
+                            if (s != null)
+                            {
+                                mat.shader = s;
+                                shaderSet = true;
+                                Logger.LogInfo($"[AlphaMode]   Установлен шейдер: {s.name}");
+                                break;
+                            }
+                        }
+                        
+                        if (!shaderSet)
+                        {
+                            Logger.LogWarning($"[AlphaMode] ВНИМАНИЕ: Не удалось найти подходящий шейдер! Оставляем {originalShader}");
+                        }
+                        
                         mat.EnableKeyword("_ALPHABLEND_ON");
                         mat.SetFloat("_Mode", 3f);
                         mat.SetFloat("_SrcBlend", (float)UnityEngine.Rendering.BlendMode.SrcAlpha);
@@ -1682,9 +1754,14 @@ namespace MTS_CustomTrolley
                         mat.SetFloat("_ZWrite", 0f);
                         mat.renderQueue = 3000;
                         mat.SetOverrideTag("RenderType", "Transparent");
+                        Logger.LogInfo($"[AlphaMode] Transparent: _Mode=3, renderQueue=3000, ZWrite=0");
                     }
                     break;
             }
+            
+            // Логируем финальное состояние
+            string finalShader = mat.shader != null ? mat.shader.name : "null";
+            Logger.LogInfo($"[AlphaMode] Финальный шейдер: {finalShader}, renderQueue={mat.renderQueue}");
         }
 
         // Применяет текущий альфа-режим из BodyState к материалу указанной секции
@@ -1783,6 +1860,8 @@ namespace MTS_CustomTrolley
             }
             ApplyTexture(keeper, GetActiveTexture());
             ApplyAlphaModeMaterial(keeper.CustomMaterial, GetState(s.Index).AlphaMode, GetState(s.Index).Cutoff);
+            
+            Logger.LogInfo($"[Install] Секция {s.Index}: текстура установлена, альфа-режим={GetState(s.Index).AlphaMode}, cutoff={GetState(s.Index).Cutoff:F2}");
 
             var sk = comp as SkinnedMeshRenderer;
             if (sk != null)
