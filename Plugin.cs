@@ -44,10 +44,19 @@ namespace MTS_CustomTrolley
         public float Dist;
     }
 
+    public enum AlphaMode
+    {
+        Opaque = 0,
+        Cutout = 1,
+        Transparent = 2
+    }
+
     public class BodyState
     {
         public Vector3 Off;
         public Vector3 Rot;
+        public AlphaMode AlphaMode;
+        public float Cutoff = 0.15f;
     }
 
     // Состояние ТС, которое сейчас не выбрано, но на котором остались наши изменения
@@ -299,7 +308,7 @@ namespace MTS_CustomTrolley
     public class Plugin : BaseUnityPlugin
     {
         public const string PluginGuid = "com.mts.customtrolley";   // если у вас был другой GUID, оставьте свой
-        public const string CurrentVersion = "1.0.0r";
+        public const string CurrentVersion = "1.1.0";
 
         private const int MaxSections = 8;
         private const int MinBodyVerts = 300;
@@ -1619,6 +1628,75 @@ namespace MTS_CustomTrolley
             if (k.CustomMaterial.HasProperty("_BaseMap")) k.CustomMaterial.SetTexture("_BaseMap", tex);
         }
 
+        // Настройка материала для поддержки прозрачности.
+        // Opaque — как обычно (альфа игнорируется).
+        // Cutout  — бинарная прозрачность: пиксель либо полностью видим, либо нет (безопасно для игры, хорошо для стекла).
+        // Transparent — полноценное альфа-смешивание (может вызывать артефакты сортировки).
+        private static void ApplyAlphaModeMaterial(Material mat, AlphaMode mode, float cutoff)
+        {
+            if (mat == null) return;
+
+            // Сброс: отключаем все альфа-ключевые слова
+            mat.DisableKeyword("_ALPHATEST_ON");
+            mat.DisableKeyword("_ALPHABLEND_ON");
+            mat.DisableKeyword("_ALPHAPREMULTIPLY_ON");
+
+            switch (mode)
+            {
+                case AlphaMode.Opaque:
+                    if (mat.HasProperty("_Mode")) mat.SetFloat("_Mode", 0f);
+                    mat.renderQueue = 2000;
+                    mat.SetOverrideTag("RenderType", "");
+                    if (mat.HasProperty("_ZWrite")) mat.SetFloat("_ZWrite", 1f);
+                    break;
+
+                case AlphaMode.Cutout:
+                    mat.EnableKeyword("_ALPHATEST_ON");
+                    if (mat.HasProperty("_Mode")) mat.SetFloat("_Mode", 1f);
+                    if (mat.HasProperty("_Cutoff")) mat.SetFloat("_Cutoff", Mathf.Clamp(cutoff, 0.01f, 0.99f));
+                    mat.renderQueue = 2450;
+                    mat.SetOverrideTag("RenderType", "TransparentCutout");
+                    if (mat.HasProperty("_ZWrite")) mat.SetFloat("_ZWrite", 1f);
+                    break;
+
+                case AlphaMode.Transparent:
+                    mat.EnableKeyword("_ALPHABLEND_ON");
+                    if (mat.HasProperty("_Mode")) mat.SetFloat("_Mode", 2f);
+                    if (mat.HasProperty("_SrcBlend"))
+                        mat.SetFloat("_SrcBlend", (float)UnityEngine.Rendering.BlendMode.SrcAlpha);
+                    if (mat.HasProperty("_DstBlend"))
+                        mat.SetFloat("_DstBlend", (float)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);
+                    if (mat.HasProperty("_ZWrite")) mat.SetFloat("_ZWrite", 0f);
+                    mat.renderQueue = 3000;
+                    mat.SetOverrideTag("RenderType", "Transparent");
+                    break;
+            }
+        }
+
+        // Применяет текущий альфа-режим из BodyState к материалу указанной секции
+        private void ApplyAlphaToSection(int sectionIndex)
+        {
+            VehicleSection s = FindSec(sectionIndex);
+            if (s == null || s.BodyComp == null) return;
+            var k = s.BodyComp.GetComponent<OriginalMeshKeeper>();
+            if (k == null || k.CustomMaterial == null) return;
+            BodyState st = GetState(sectionIndex);
+            ApplyAlphaModeMaterial(k.CustomMaterial, st.AlphaMode, st.Cutoff);
+        }
+
+        // Применяет альфа-режимы ко всем установленным секциям (после загрузки конфига, переключения слота)
+        private void ReapplyAllAlphaModes()
+        {
+            foreach (VehicleSection s in sections)
+            {
+                if (s.BodyComp == null) continue;
+                var k = s.BodyComp.GetComponent<OriginalMeshKeeper>();
+                if (k == null || k.CustomMaterial == null) continue;
+                BodyState st = GetState(s.Index);
+                ApplyAlphaModeMaterial(k.CustomMaterial, st.AlphaMode, st.Cutoff);
+            }
+        }
+
         private void SetActiveTexture(string path)
         {
             activeTexturePath = path;
@@ -1690,6 +1768,7 @@ namespace MTS_CustomTrolley
                 keeper.CustomMaterial.name = "CustomBodyMat";
             }
             ApplyTexture(keeper, GetActiveTexture());
+            ApplyAlphaModeMaterial(keeper.CustomMaterial, GetState(s.Index).AlphaMode, GetState(s.Index).Cutoff);
 
             var sk = comp as SkinnedMeshRenderer;
             if (sk != null)
@@ -1978,6 +2057,9 @@ namespace MTS_CustomTrolley
                     var st = new BodyState();
                     st.Off = new Vector3(MiniJson.Num(o, "offsetX", 0), MiniJson.Num(o, "offsetY", 0), MiniJson.Num(o, "offsetZ", 0));
                     st.Rot = new Vector3(MiniJson.Num(o, "rotX", 0), MiniJson.Num(o, "rotY", 0), MiniJson.Num(o, "rotZ", 0));
+                    st.AlphaMode = (AlphaMode)Mathf.Clamp((int)MiniJson.Num(o, "alphaMode", 0), 0, 2);
+                    float cf = MiniJson.Num(o, "cutoff", 0.15f);
+                    st.Cutoff = Mathf.Clamp(cf, 0.01f, 0.99f);
                     newBody[idx] = st;
                 }
                 else if (o.ContainsKey("offX") || o.ContainsKey("offY") || o.ContainsKey("offZ"))
@@ -2007,6 +2089,7 @@ namespace MTS_CustomTrolley
             if (vehicleTr == null || sections.Count == 0) RescanSections();
             RefreshGroupOffsetsFromDictionaries();
             foreach (VehicleSection s in sections) ApplyBodyState(s);
+            ReapplyAllAlphaModes();
 
             // ключи из файла, которым не нашлось группы на этом ТС
             var known = new HashSet<string>(StringComparer.Ordinal);
@@ -2049,7 +2132,9 @@ namespace MTS_CustomTrolley
                 BodyState st = bodyStates[i];
                 entries.Add("  \"" + (i == 1 ? "Body" : "Body_" + i) + "\": { \"offsetX\": " + Fmt(st.Off.x) +
                             ", \"offsetY\": " + Fmt(st.Off.y) + ", \"offsetZ\": " + Fmt(st.Off.z) +
-                            ", \"rotX\": " + Fmt(st.Rot.x) + ", \"rotY\": " + Fmt(st.Rot.y) + ", \"rotZ\": " + Fmt(st.Rot.z) + " }");
+                            ", \"rotX\": " + Fmt(st.Rot.x) + ", \"rotY\": " + Fmt(st.Rot.y) + ", \"rotZ\": " + Fmt(st.Rot.z) +
+                            ", \"alphaMode\": " + (int)st.AlphaMode +
+                            ", \"cutoff\": " + Fmt(st.Cutoff) + " }");
             }
             var keys = new List<string>(partOffsets.Keys);
             keys.Sort(StringComparer.Ordinal);
@@ -2334,6 +2419,44 @@ namespace MTS_CustomTrolley
             GUILayout.EndHorizontal();
 
             Btn("Скрывать двери оригинала: " + (hideDoors ? "ДА" : "НЕТ"), ToggleDoors);
+
+            // ─── Альфа-режим текстуры ───
+            GUILayout.Space(4);
+            {
+                BodyState bst = GetState(si);
+                string[] alphaLabels = { "Непрозрачный", "Cutout (вырезание)", "Прозрачный" };
+                int curAlpha = (int)bst.AlphaMode;
+                GUILayout.Label("Альфа текстуры:");
+                int newAlpha = GUILayout.SelectionGrid(curAlpha, alphaLabels, 3);
+                if (newAlpha != curAlpha)
+                {
+                    int na = newAlpha;
+                    Post(() => {
+                        GetState(si).AlphaMode = (AlphaMode)na;
+                        ApplyAlphaToSection(si);
+                    });
+                }
+                if (bst.AlphaMode == AlphaMode.Cutout)
+                {
+                    GUILayout.BeginHorizontal();
+                    GUILayout.Label("Порог cutout: " + bst.Cutoff.ToString("0.00", CultureInfo.InvariantCulture), GUILayout.Width(140));
+                    Btn("-", () => {
+                        BodyState bs = GetState(si);
+                        bs.Cutoff = Mathf.Clamp(bs.Cutoff - 0.05f, 0.01f, 0.99f);
+                        ApplyAlphaToSection(si);
+                    }, GUILayout.Width(40));
+                    Btn("+", () => {
+                        BodyState bs = GetState(si);
+                        bs.Cutoff = Mathf.Clamp(bs.Cutoff + 0.05f, 0.01f, 0.99f);
+                        ApplyAlphaToSection(si);
+                    }, GUILayout.Width(40));
+                    GUILayout.EndHorizontal();
+                }
+                else if (bst.AlphaMode == AlphaMode.Transparent)
+                {
+                    GUILayout.Label("Внимание: прозрачный режим может вызывать артефакты сортировки в игре.", wrapStyle);
+                }
+            }
 
             GUILayout.Space(4);
             Btn("Движение узлов >>", () => level = 3);
