@@ -59,6 +59,12 @@ namespace MTS_CustomTrolley
         public float Cutoff = 0.15f;
     }
 
+    public class TextureAlphaInfo
+    {
+        public bool HasFullAlpha;
+        public bool HasSemiAlpha;
+    }
+
     // Состояние ТС, которое сейчас не выбрано, но на котором остались наши изменения
     public class VehicleSlot
     {
@@ -376,6 +382,7 @@ namespace MTS_CustomTrolley
         // текстуры
         private string activeTexturePath;
         private readonly Dictionary<string, Texture2D> textureCache = new Dictionary<string, Texture2D>();
+        private readonly Dictionary<string, TextureAlphaInfo> textureAlphaInfo = new Dictionary<string, TextureAlphaInfo>();
 
         // типы игры
         private readonly Dictionary<string, Type> typeCache = new Dictionary<string, Type>();
@@ -1593,8 +1600,10 @@ namespace MTS_CustomTrolley
             // Проверяем есть ли альфа-канал (проверяем всю текстуру с шагом)
             if (t.width > 0 && t.height > 0)
             {
-                bool hasAlpha = false;
-                int alphaCount = 0;
+                bool hasFullAlpha = false;      // полностью прозрачные пиксели (alpha < 0.05)
+                bool hasSemiAlpha = false;      // полупрозрачные пиксели (0.05 <= alpha <= 0.95)
+                int fullAlphaCount = 0;
+                int semiAlphaCount = 0;
                 int totalChecked = 0;
                 int stepX = Mathf.Max(1, t.width / 100);
                 int stepY = Mathf.Max(1, t.height / 100);
@@ -1605,15 +1614,38 @@ namespace MTS_CustomTrolley
                     {
                         Color c = t.GetPixel(x, y);
                         totalChecked++;
-                        if (c.a < 0.95f)
+                        if (c.a < 0.05f)
                         {
-                            hasAlpha = true;
-                            alphaCount++;
+                            hasFullAlpha = true;
+                            fullAlphaCount++;
+                        }
+                        else if (c.a <= 0.95f)
+                        {
+                            hasSemiAlpha = true;
+                            semiAlphaCount++;
                         }
                     }
                 }
                 
-                Logger.LogInfo($"[Texture] Альфа-канал: {(hasAlpha ? $"ОБНАРУЖЕН ({alphaCount} прозрачных из {totalChecked} проверенных)" : "не обнаружен (все пиксели непрозрачные)")}");
+                string alphaInfo;
+                if (hasSemiAlpha)
+                {
+                    alphaInfo = $"ОБНАРУЖЕН полупрозрачный альфа-канал ({semiAlphaCount} полупрозрачных, {fullAlphaCount} полностью прозрачных из {totalChecked})";
+                    Logger.LogInfo($"[Texture] {alphaInfo} → рекомендуется Transparent режим");
+                }
+                else if (hasFullAlpha)
+                {
+                    alphaInfo = $"ОБНАРУЖЕН альфа-канал ({fullAlphaCount} полностью прозрачных из {totalChecked})";
+                    Logger.LogInfo($"[Texture] {alphaInfo} → рекомендуется Cutout режим");
+                }
+                else
+                {
+                    alphaInfo = "не обнаружен (все пиксели непрозрачные)";
+                    Logger.LogInfo($"[Texture] {alphaInfo}");
+                }
+                
+                // Сохраняем информацию о текстуре для автоопределения режима
+                textureAlphaInfo[path] = new TextureAlphaInfo { HasFullAlpha = hasFullAlpha, HasSemiAlpha = hasSemiAlpha };
             }
             
             return t;
@@ -1802,10 +1834,35 @@ namespace MTS_CustomTrolley
         {
             activeTexturePath = path;
             Texture2D tex = LoadTexture(path);
+            
+            // Автоопределение режима альфы если текущий Opaque
+            TextureAlphaInfo info;
+            if (textureAlphaInfo.TryGetValue(path, out info))
+            {
+                foreach (VehicleSection s in sections)
+                {
+                    BodyState st = GetState(s.Index);
+                    if (st.AlphaMode == AlphaMode.Opaque)
+                    {
+                        if (info.HasSemiAlpha)
+                        {
+                            st.AlphaMode = AlphaMode.Transparent;
+                            Logger.LogInfo($"[AutoMode] Секция {s.Index}: автопереключение на Transparent (полупрозрачные пиксели)");
+                        }
+                        else if (info.HasFullAlpha)
+                        {
+                            st.AlphaMode = AlphaMode.Cutout;
+                            Logger.LogInfo($"[AutoMode] Секция {s.Index}: автопереключение на Cutout (полностью прозрачные пиксели)");
+                        }
+                    }
+                }
+            }
+            
             foreach (VehicleSection s in sections)
             {
                 if (s.BodyComp == null) continue;
                 ApplyTexture(s.BodyComp.GetComponent<OriginalMeshKeeper>(), tex);
+                ApplyAlphaModeMaterial(s.BodyComp.GetComponent<OriginalMeshKeeper>().CustomMaterial, GetState(s.Index).AlphaMode, GetState(s.Index).Cutoff);
             }
             status = "Текстура: " + Path.GetFileName(path);
         }
