@@ -1629,9 +1629,11 @@ namespace MTS_CustomTrolley
         }
 
         // Настройка материала для поддержки прозрачности.
-        // Opaque — как обычно (альфа игнорируется).
-        // Cutout  — бинарная прозрачность: пиксель либо полностью видим, либо нет (безопасно для игры, хорошо для стекла).
-        // Transparent — полноценное альфа-смешивание (может вызывать артефакты сортировки).
+        // Opaque — как обычно (альфа игнорируется, оригинальный шейдер игры).
+        // Cutout  — бинарная прозрачность: пиксель либо полностью видим, либо нет.
+        //           Для корректной работы заменяем шейдер на Standard (cutout).
+        // Transparent — полноценное альфа-смешивание: видно объекты за поверхностью.
+        //               Для корректной работы заменяем шейдер на Standard (transparent).
         private static void ApplyAlphaModeMaterial(Material mat, AlphaMode mode, float cutoff)
         {
             if (mat == null) return;
@@ -1644,31 +1646,43 @@ namespace MTS_CustomTrolley
             switch (mode)
             {
                 case AlphaMode.Opaque:
-                    if (mat.HasProperty("_Mode")) mat.SetFloat("_Mode", 0f);
-                    mat.renderQueue = 2000;
+                    // Возвращаемся к оригинальному шейдеру игры — он сохраняется в CustomMaterial.name
+                    // Ничего не меняем, пусть остаётся как есть
+                    mat.renderQueue = -1;
                     mat.SetOverrideTag("RenderType", "");
-                    if (mat.HasProperty("_ZWrite")) mat.SetFloat("_ZWrite", 1f);
                     break;
 
                 case AlphaMode.Cutout:
-                    mat.EnableKeyword("_ALPHATEST_ON");
-                    if (mat.HasProperty("_Mode")) mat.SetFloat("_Mode", 1f);
-                    if (mat.HasProperty("_Cutoff")) mat.SetFloat("_Cutoff", Mathf.Clamp(cutoff, 0.01f, 0.99f));
-                    mat.renderQueue = 2450;
-                    mat.SetOverrideTag("RenderType", "TransparentCutout");
-                    if (mat.HasProperty("_ZWrite")) mat.SetFloat("_ZWrite", 1f);
+                    // Переключаем на Standard шейдер с режимом Cutout
+                    // Standard шейдер гарантированно поддерживает альфа-вырезание
+                    {
+                        Shader std = Shader.Find("Standard");
+                        if (std != null) mat.shader = std;
+                        mat.EnableKeyword("_ALPHATEST_ON");
+                        mat.SetFloat("_Mode", 1f);
+                        mat.SetFloat("_Cutoff", Mathf.Clamp(cutoff, 0.01f, 0.99f));
+                        mat.renderQueue = 2450;
+                        mat.SetOverrideTag("RenderType", "TransparentCutout");
+                        mat.SetFloat("_ZWrite", 1f);
+                        mat.SetFloat("_SrcBlend", (float)UnityEngine.Rendering.BlendMode.One);
+                        mat.SetFloat("_DstBlend", (float)UnityEngine.Rendering.BlendMode.Zero);
+                    }
                     break;
 
                 case AlphaMode.Transparent:
-                    mat.EnableKeyword("_ALPHABLEND_ON");
-                    if (mat.HasProperty("_Mode")) mat.SetFloat("_Mode", 2f);
-                    if (mat.HasProperty("_SrcBlend"))
+                    // Переключаем на Standard шейдер с режимом Transparent
+                    // Позволяет видеть объекты за полупрозрачной поверхностью
+                    {
+                        Shader std = Shader.Find("Standard");
+                        if (std != null) mat.shader = std;
+                        mat.EnableKeyword("_ALPHABLEND_ON");
+                        mat.SetFloat("_Mode", 3f);
                         mat.SetFloat("_SrcBlend", (float)UnityEngine.Rendering.BlendMode.SrcAlpha);
-                    if (mat.HasProperty("_DstBlend"))
                         mat.SetFloat("_DstBlend", (float)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);
-                    if (mat.HasProperty("_ZWrite")) mat.SetFloat("_ZWrite", 0f);
-                    mat.renderQueue = 3000;
-                    mat.SetOverrideTag("RenderType", "Transparent");
+                        mat.SetFloat("_ZWrite", 0f);
+                        mat.renderQueue = 3000;
+                        mat.SetOverrideTag("RenderType", "Transparent");
+                    }
                     break;
             }
         }
