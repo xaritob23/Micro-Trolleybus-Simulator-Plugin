@@ -24,7 +24,16 @@ namespace MTS_SceneEditor
         Stop,
         RouteWaypoint,
         Spawn,
-        NativeObject
+        NativeObject,
+        WirePole
+    }
+
+    public struct GameTextureInfo
+    {
+        public string key;
+        public string label;
+        public string category;
+        public Texture2D texture;
     }
 
     public class NativeTemplateInfo
@@ -92,6 +101,12 @@ namespace MTS_SceneEditor
         private Material _nativeWireMat;
         private Material _nativePoleMat;
         private AudioClip _nativeStrelkaClip;
+        // Текстуры, найденные в загруженных материалах игры (газон, асфальт, плитка...).
+        public readonly List<GameTextureInfo> AvailableGameTextures = new List<GameTextureInfo>();
+        private readonly Dictionary<string, Texture2D> _gameTextures = new Dictionary<string, Texture2D>(StringComparer.OrdinalIgnoreCase);
+        // Живые объекты авто-опор КС (ключ wireId|имя опоры) и их геометрия для редактора.
+        private readonly Dictionary<string, GameObject> _livePoleObjects = new Dictionary<string, GameObject>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<PoleInfo> _poleInfos = new List<PoleInfo>();
         private bool _harvestingAdditive;
         private int _lastTrollsSig = -1;
 
@@ -415,6 +430,18 @@ namespace MTS_SceneEditor
                 snap.allowAllAxis = true;
                 return true;
             }
+            if (kind == EntityKind.WirePole)
+            {
+                PoleInfo pi = FindPoleInfo(ownerId);
+                if (pi == null) return false;
+                snap.position = pi.basePos;
+                snap.eulerAngles = new Vector3(0f, pi.yawDeg, 0f);
+                snap.scale = Vector3.one;
+                snap.allowRotate = true;
+                snap.allowScale = false;
+                snap.allowAllAxis = true;
+                return true;
+            }
             if (kind == EntityKind.RoadPath)
             {
                 RoadPathData rp = ActiveSceneData.roadPaths.Find(x => x.id == ownerId);
@@ -467,6 +494,23 @@ namespace MTS_SceneEditor
                 if (_liveGizmoMarkers.TryGetValue("wp:" + ownerId + ":" + index, out marker) && marker != null)
                 {
                     marker.transform.position = snap.position + Vector3.up * 0.2f;
+                }
+                return;
+            }
+
+            if (kind == EntityKind.WirePole)
+            {
+                PoleInfo pi = FindPoleInfo(ownerId);
+                GameObject pg;
+                if (pi != null && _livePoleObjects.TryGetValue(ownerId, out pg) && pg != null)
+                {
+                    // При вращении гизмо опора «едет» по дуге вокруг точки КС, как и при коммите.
+                    float deltaYaw = Mathf.DeltaAngle(pi.yawDeg, snap.eulerAngles.y);
+                    Vector3 livePos = snap.position;
+                    if (Mathf.Abs(deltaYaw) > 0.01f && Mathf.Abs(deltaYaw) < 179f)
+                        livePos = SceneMath.OrbitY(snap.position, pi.anchor, deltaYaw);
+                    pg.transform.position = livePos;
+                    pg.transform.rotation = Quaternion.Euler(0f, snap.eulerAngles.y, 0f);
                 }
                 return;
             }
@@ -592,6 +636,27 @@ namespace MTS_SceneEditor
                     sw.yawDeg = snap.eulerAngles.y;
                     sw.triggerSize = Vec3.FromUnity(snap.scale);
                     needRebuild = true;
+                }
+            }
+            else if (kind == EntityKind.WirePole)
+            {
+                PoleInfo pi = FindPoleInfo(ownerId);
+                if (pi != null)
+                {
+                    WirePoleData pd = EnsurePoleOverride(ownerId, pi);
+                    if (pd != null)
+                    {
+                        float newYaw = Mathf.Repeat(snap.eulerAngles.y + 180f, 360f) - 180f;
+                        // Позиция в сцене — «номинальная» (до поворота вокруг точки КС),
+                        // поэтому снимаем текущий поворот обратным вращением.
+                        Vector3 nominal = Mathf.Abs(pi.yawDeg) > 0.01f
+                            ? SceneMath.OrbitY(snap.position, pi.anchor, -pi.yawDeg)
+                            : snap.position;
+                        pd.moved = true;
+                        pd.position = Vec3.FromUnity(nominal);
+                        pd.yawDeg = newYaw;
+                        needRebuild = true;
+                    }
                 }
             }
             else if (kind == EntityKind.WireNode)
@@ -1356,7 +1421,103 @@ namespace MTS_SceneEditor
             }
 
             SortNativeModels();
+            CollectGameTextures();
             _log("Сохранено игровых 3D-шаблонов из _NSK 0.8: " + AvailableNativeModels.Count);
+        }
+
+        // Собираем текстуры из уже загруженных материалов игры: их можно ставить на землю,
+        // дороги и плиты вместо процедурных (пункт «текстуры как в игре»).
+        private void CollectGameTextures()
+        {
+            AvailableGameTextures.Clear();
+            _gameTextures.Clear();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            Texture2D[] found;
+            try { found = Resources.FindObjectsOfTypeAll<Texture2D>(); }
+            catch { found = new Texture2D[0]; }
+            for (int i = 0; i < found.Length; i++)
+            {
+                Texture2D t = found[i];
+                if (t == null) continue;
+                if (t.width < 64 || t.height < 64) continue;
+                string nm = t.name ?? "";
+                if (string.IsNullOrEmpty(nm)) continue;
+                string low = nm.ToLowerInvariant();
+                if (low.Contains("sky") || low.Contains("cubemap") || low.Contains("normalmap")) continue;
+                if (low.Contains("font") || low.Contains("ui_") || low.Contains("sprite")) continue;
+                if (!seen.Add(low)) continue;
+                string key = "game:" + nm;
+                _gameTextures[key] = t;
+                AvailableGameTextures.Add(new GameTextureInfo
+                {
+                    key = key,
+                    label = nm,
+                    category = ClassifyTextureCategory(low),
+                    texture = t
+                });
+            }
+            // Материалы родных дорог/земли/опор: даже если имя текстуры «мусорное», она точно подходит.
+            TryAddMaterialTexture(GameObject.Find("Game/Map/Roads/road001"));
+            TryAddMaterialTexture(GameObject.Find("Game/Map/Roads/road002"));
+            TryAddMaterialTexture(GameObject.Find("Game/Map/Ground"));
+            TryAddMaterialTexture(GameObject.Find("Game/Map/Stolbi"));
+            TryAddMaterialTexture(GameObject.Find("Game/Map/seldom"));
+            AvailableGameTextures.Sort((a, b) =>
+            {
+                int c = string.Compare(a.category, b.category, StringComparison.OrdinalIgnoreCase);
+                if (c != 0) return c;
+                return string.Compare(a.label, b.label, StringComparison.OrdinalIgnoreCase);
+            });
+            _log("Найдено текстур игры: " + AvailableGameTextures.Count);
+        }
+
+        private void TryAddMaterialTexture(GameObject go)
+        {
+            if (go == null) return;
+            MeshRenderer mr = go.GetComponent<MeshRenderer>();
+            if (mr == null || mr.sharedMaterial == null) return;
+            Texture tex = mr.sharedMaterial.mainTexture;
+            if (tex == null) return;
+            string nm = tex.name ?? "";
+            if (string.IsNullOrEmpty(nm)) return;
+            string key = "game:" + nm;
+            if (_gameTextures.ContainsKey(key)) return;
+            Texture2D t2 = tex as Texture2D;
+            if (t2 == null) return;
+            _gameTextures[key] = t2;
+            AvailableGameTextures.Add(new GameTextureInfo
+            {
+                key = key,
+                label = nm,
+                category = "Дороги и земля (игра)",
+                texture = t2
+            });
+        }
+
+        private static string ClassifyTextureCategory(string low)
+        {
+            if (low.Contains("asfalt") || low.Contains("asphalt") || low.Contains("road") || low.Contains("dorog")
+                || low.Contains("shosse") || low.Contains("highway") || low.Contains("roadside"))
+                return "Асфальт / дорога";
+            if (low.Contains("grass") || low.Contains("trava") || low.Contains("gazon") || low.Contains("lawn")
+                || low.Contains("ground") || low.Contains("zeml") || low.Contains("land"))
+                return "Трава / земля";
+            if (low.Contains("concrete") || low.Contains("beton") || low.Contains("trot") || low.Contains("pavement")
+                || low.Contains("plit") || low.Contains("tile") || low.Contains("bordu") || low.Contains("curb"))
+                return "Плитка / бетон";
+            if (low.Contains("gravel") || low.Contains("graviy") || low.Contains("pesok") || low.Contains("sand"))
+                return "Гравий / песок";
+            return "Прочие текстуры";
+        }
+
+        // Текстура из игры по ключу (game:Имя). null — не найдена.
+        public Texture2D FindGameTexture(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return null;
+            Texture2D t;
+            if (_gameTextures.TryGetValue(key, out t) && t != null) return t;
+            return null;
         }
 
         public void StartHarvestOldCity()
@@ -2189,6 +2350,8 @@ namespace MTS_SceneEditor
         {
             float def = wp != null && wp.poleSide < 0 ? -1f : 1f;
             if (wp == null || wp.nodes == null || wp.nodes.Count < 2) return def;
+            // Явный выбор стороны в инспекторе — авто-определение выключено.
+            if (!wp.autoPoleSide) return def;
             // Голосуем только на СТАРОМ ГОРОДЕ и только по свежесобранным родным опорам
             if (ActiveSceneData == null || ActiveSceneData.baseMap != "_OldCity") return def;
             if (_oldCityNativePoles == null || _oldCityNativePoles.Count == 0) return def;
@@ -2227,6 +2390,22 @@ namespace MTS_SceneEditor
             }
             if (votesPlus == votesMinus) return def;
             return votesPlus > votesMinus ? 1f : -1f;
+        }
+
+        // Есть ли родная опора _OldCity не дальше maxDist (по XZ) от точки — чтобы не ставить
+        // свою опору поверх родной.
+        private bool NativePoleNear(Vector3 p, float maxDist)
+        {
+            if (_oldCityNativePoles == null || _oldCityNativePoles.Count == 0) return false;
+            float maxD2 = maxDist * maxDist;
+            for (int i = 0; i < _oldCityNativePoles.Count; i++)
+            {
+                Vector3 np = _oldCityNativePoles[i];
+                float dx = np.x - p.x;
+                float dz = np.z - p.z;
+                if (dx * dx + dz * dz <= maxD2) return true;
+            }
+            return false;
         }
 
         // Правда, если вдоль линии стоят родные опоры (≥2 в 8.5 м от оси, либо ≥1 для короткой линии):
@@ -3486,6 +3665,8 @@ namespace MTS_SceneEditor
         {
             _liveEntityObjects.Clear();
             _liveGizmoMarkers.Clear();
+            _livePoleObjects.Clear();
+            _poleInfos.Clear();
             _spawnMarkerGo = null;
             _spawnArrowGo = null;
             if (_customRoot != null) { UObject.Destroy(_customRoot); _customRoot = null; }
@@ -3533,7 +3714,14 @@ namespace MTS_SceneEditor
                 Material gMat = CreateMaterial(scene.ground.color.ToUnity(), 0.04f, null);
                 string preset = string.IsNullOrEmpty(scene.ground.surfacePreset) ? "grass" : scene.ground.surfacePreset.Trim().ToLowerInvariant();
                 float tile = Mathf.Max(1f, scene.ground.uvTile);
-                if (!string.IsNullOrEmpty(scene.ground.texturePath))
+                Texture2D groundGameTex = FindGameTexture(scene.ground.gameTextureKey);
+                if (groundGameTex != null)
+                {
+                    gMat.mainTexture = groundGameTex;
+                    gMat.mainTextureScale = new Vector2(tile, tile);
+                    gMat.color = Color.white;
+                }
+                else if (!string.IsNullOrEmpty(scene.ground.texturePath))
                 {
                     string tp = SceneStorage.ResolveAssetPath(scene.name, scene.ground.texturePath);
                     Texture2D tex = ObjModelLoader.LoadTexture(tp, true);
@@ -3548,7 +3736,7 @@ namespace MTS_SceneEditor
                 {
                     string usePreset = preset == "none" ? "grid" : preset;
                     Texture2D procTex = MeshPrimitives.CreateGroundTexture(
-                        usePreset, 256, scene.ground.color.ToUnity(), scene.ground.showGrid);
+                        usePreset, 512, scene.ground.color.ToUnity(), scene.ground.showGrid);
                     _runtimeTextures.Add(procTex);
                     gMat.mainTexture = procTex;
                     gMat.mainTextureScale = new Vector2(tile, tile);
@@ -3567,18 +3755,25 @@ namespace MTS_SceneEditor
             {
                 RoadPathData rp = scene.roadPaths[i];
                 if (rp.points == null || rp.points.Count < 2) continue;
-                List<Vector3> pts = SceneMath.ExpandPolyline(rp.points, rp.closedLoop, rp.smoothCorners, rp.curveSubdivisions);
+                List<Vector3> pts = SceneMath.ExpandRoadPath(rp);
                 if (pts.Count < 2) continue;
+                float roadWidth = SceneMath.RoadWidth(rp);
 
                 var rGo = new GameObject("RoadPath_" + rp.name);
                 rGo.transform.SetParent(roadsParent.transform, false);
 
-                Mesh deck = MeshPrimitives.BuildRoadPathMesh(pts, rp.closedLoop, rp.width, rp.thickness, rp.uvScale);
+                Mesh deck = MeshPrimitives.BuildRoadPathMesh(pts, rp.closedLoop, roadWidth, rp.thickness, rp.uvScale);
                 if (deck != null)
                 {
                     _runtimeMeshes.Add(deck);
                     Material rMat = CreateMaterial(rp.color.ToUnity(), 0.08f, null);
-                    if (!string.IsNullOrEmpty(rp.texturePath))
+                    Texture2D roadGameTex = FindGameTexture(rp.gameTextureKey);
+                    if (roadGameTex != null)
+                    {
+                        rMat.mainTexture = roadGameTex;
+                        rMat.color = Color.white;
+                    }
+                    else if (!string.IsNullOrEmpty(rp.texturePath))
                     {
                         Texture2D tex = ObjModelLoader.LoadTexture(SceneStorage.ResolveAssetPath(scene.name, rp.texturePath), true);
                         if (tex != null) { rMat.mainTexture = tex; rMat.color = Color.white; }
@@ -3592,7 +3787,7 @@ namespace MTS_SceneEditor
 
                 if (rp.hasCurbs)
                 {
-                    Mesh curbs = MeshPrimitives.BuildCurbsMesh(pts, rp.closedLoop, rp.width, rp.curbWidth, rp.curbHeight);
+                    Mesh curbs = MeshPrimitives.BuildCurbsMesh(pts, rp.closedLoop, roadWidth, rp.curbWidth, rp.curbHeight);
                     if (curbs != null)
                     {
                         _runtimeMeshes.Add(curbs);
@@ -3607,7 +3802,8 @@ namespace MTS_SceneEditor
                 if (rp.hasMarkings)
                 {
                     // Поднимаем разметку на 3.8 см, чтобы исключить Z-fighting на большом расстоянии
-                    Mesh marks = MeshPrimitives.BuildMarkingsMesh(pts, rp.closedLoop, 0.14f, 0.038f, 3.0f, 3.0f);
+                    int lanesForMarks = rp.lanes > 0 ? rp.lanes : 2;
+                    Mesh marks = MeshPrimitives.BuildMarkingsMesh(pts, rp.closedLoop, 0.14f, 0.038f, 3.0f, 3.0f, lanesForMarks, roadWidth);
                     if (marks != null)
                     {
                         _runtimeMeshes.Add(marks);
@@ -3633,7 +3829,14 @@ namespace MTS_SceneEditor
                 sGo.transform.localScale = rs.scale.ToUnity();
 
                 Material sMat = CreateMaterial(rs.color.ToUnity(), 0.08f, null);
-                if (!string.IsNullOrEmpty(rs.texturePath))
+                Texture2D slabGameTex = FindGameTexture(rs.gameTextureKey);
+                if (slabGameTex != null)
+                {
+                    sMat.mainTexture = slabGameTex;
+                    sMat.mainTextureScale = new Vector2(rs.uvTile, rs.uvTile);
+                    sMat.color = Color.white;
+                }
+                else if (!string.IsNullOrEmpty(rs.texturePath))
                 {
                     Texture2D tex = ObjModelLoader.LoadTexture(SceneStorage.ResolveAssetPath(scene.name, rs.texturePath), true);
                     if (tex != null)
@@ -3697,8 +3900,11 @@ namespace MTS_SceneEditor
                 // «Направление» КС: сторону столбов определяем по реальным родным опорам _OldCity,
                 // а не по случайному порядку сшивки цепочки — после переимпорта сторона не «сбрасывается».
                 float sideSign = DetectChainSideSign(wp);
-                // Если вдоль линии уже стоят родные столбы — свои НЕ ставим (никаких дублей и «паутины»).
-                bool nativeServes = OldCityChainServedByNatives(pts);
+                bool bothSides = wp.poleSides >= 1;
+                // Если вдоль линии уже стоят родные столбы — свои НЕ ставим по шагу, но на поворотах
+                // и на концах свои опоры ставим всегда: иначе КС на изломах висит в воздухе.
+                bool nativeEdgeServes = OldCityChainServedByNatives(pts) && !wp.ignoreNativePoles;
+                bool useAutoPoles = wp.autoPoles && wp.poleSpacing > 4f;
 
                 for (int i = 0; i < segs; i++)
                 {
@@ -3736,49 +3942,49 @@ namespace MTS_SceneEditor
                         if (mcR != null) rightList.Add(mcR);
                     }
 
-                    // Автоматическая расстановка опор КС: обязательно в начале, на изломах (>38°), через шаг И на конце
-                    // незамкнутого участка — но только если линию НЕ обслуживают родные опоры _OldCity.
-                    if (wp.autoPoles && wp.poleSpacing > 4f && !nativeServes)
+                    if (!useAutoPoles) continue;
+
+                    // Поворот (излом) линии: угол между предыдущим и текущим сегментом.
+                    float turnAngle = 0f;
+                    if (i > 0)
                     {
-                        Vector3 dir = delta / len;
-                        Vector3 rightSeg = Vector3.Cross(Vector3.up, dir).normalized;
+                        Vector3 prev = pts[i] - pts[i - 1];
+                        if (prev.sqrMagnitude > 0.02f && delta.sqrMagnitude > 0.02f)
+                            turnAngle = Vector3.Angle(prev.normalized, delta.normalized);
+                    }
 
-                        bool sharpCornerStart = false;
-                        if (i > 0)
+                    Vector3 dir = delta / len;
+                    Vector3 rightSeg = Vector3.Cross(Vector3.up, dir).normalized;
+
+                    // Опора в узле i: начало цепочки, поворот (>12°) или обычный шаг.
+                    bool isCorner = turnAngle > 12f;
+                    bool cornerDue = isCorner && (!hasLastPole || (a - lastPoleCenter).sqrMagnitude >= 25f);
+                    if (cornerDue && nativeEdgeServes && NativePoleNear(a, 8.5f)) cornerDue = false;
+                    bool stepServes = !nativeEdgeServes;
+                    bool startDue = i == 0 && stepServes && (!hasLastPole || (a - lastPoleCenter).sqrMagnitude >= 4f);
+
+                    if (startDue || cornerDue)
+                    {
+                        Vector3 wLs = aL;
+                        Vector3 wRs = aR;
+                        Vector3 wCs = (wLs + wRs) * 0.5f;
+                        if (!hasLastPole || (wCs - lastPoleCenter).sqrMagnitude >= 4f)
                         {
-                            Vector3 prev = pts[i] - pts[i - 1];
-                            if (prev.sqrMagnitude > 0.02f)
-                            {
-                                float ang = Vector3.Angle(prev.normalized, dir);
-                                // На поворотах ставим столб только при крутом изломе (>38°) и не чаще чем через 8 м (без частокола!)
-                                if (ang > 38f && (!hasLastPole || (a - lastPoleCenter).sqrMagnitude >= 64f))
-                                    sharpCornerStart = true;
-                            }
+                            PlacePoleSlot(scene, placedPoles, wp, "Pole_" + i + "_start",
+                                wCs, rightSeg, sideSign, bothSides,
+                                wLs, wRs, poleConcrete, poleMetal, poleInsulator, wpGo.transform);
+                            hasLastPole = true;
+                            lastPoleCenter = wCs;
+                            accPoleDist = 0f;
                         }
+                    }
 
-                        if (i == 0 || sharpCornerStart)
-                        {
-                            Vector3 wLs = aL;
-                            Vector3 wRs = aR;
-                            Vector3 wCs = (wLs + wRs) * 0.5f;
-                            if (!hasLastPole || (wCs - lastPoleCenter).sqrMagnitude >= 4f)
-                            {
-                                Vector3 baseStart = new Vector3(
-                                    wCs.x + rightSeg.x * wp.poleOffset * sideSign,
-                                    wp.poleGroundY,
-                                    wCs.z + rightSeg.z * wp.poleOffset * sideSign);
-                                PlaceOrSharePole(
-                                    placedPoles, wp, "Pole_" + i + "_start",
-                                    baseStart, wLs, wRs, wCs,
-                                    poleConcrete, poleMetal, poleInsulator, wpGo.transform);
-                                hasLastPole = true;
-                                lastPoleCenter = wCs;
-                                accPoleDist = 0f;
-                            }
-                        }
-
-                        float cur = (i == 0 || sharpCornerStart) ? wp.poleSpacing : (wp.poleSpacing - accPoleDist);
-                        while (cur <= len - 2.0f)
+                    // Опоры по шагу вдоль сегмента (только если линию не держат родные опоры)
+                    if (stepServes)
+                    {
+                        float cur = (i == 0 || cornerDue) ? wp.poleSpacing : (wp.poleSpacing - accPoleDist);
+                        int guardStep = 0;
+                        while (cur <= len - 2.0f && guardStep++ < 200)
                         {
                             float t = cur / len;
                             Vector3 wireL = Vector3.Lerp(aL, bL, t);
@@ -3786,40 +3992,34 @@ namespace MTS_SceneEditor
                             Vector3 wireCenter = (wireL + wireR) * 0.5f;
                             if (!hasLastPole || (wireCenter - lastPoleCenter).sqrMagnitude >= 4f)
                             {
-                                Vector3 basePos = new Vector3(
-                                    wireCenter.x + rightSeg.x * wp.poleOffset * sideSign,
-                                    wp.poleGroundY,
-                                    wireCenter.z + rightSeg.z * wp.poleOffset * sideSign);
-                                PlaceOrSharePole(
-                                    placedPoles, wp, "Pole_" + i + "_" + Mathf.RoundToInt(cur),
-                                    basePos, wireL, wireR, wireCenter,
-                                    poleConcrete, poleMetal, poleInsulator, wpGo.transform);
+                                PlacePoleSlot(scene, placedPoles, wp, "Pole_" + i + "_" + Mathf.RoundToInt(cur),
+                                    wireCenter, rightSeg, sideSign, bothSides,
+                                    wireL, wireR, poleConcrete, poleMetal, poleInsulator, wpGo.transform);
                                 hasLastPole = true;
                                 lastPoleCenter = wireCenter;
                             }
                             cur += wp.poleSpacing;
                         }
                         accPoleDist = (accPoleDist + len) % wp.poleSpacing;
+                    }
+                    else
+                    {
+                        accPoleDist += len;
+                    }
 
-                        // Гарантированная опора на конце незамкнутого участка КС
-                        if (!wp.closedLoop && i == segs - 1)
+                    // Гарантированная опора на конце незамкнутого участка КС
+                    if (!wp.closedLoop && i == segs - 1)
+                    {
+                        Vector3 wLe = bL;
+                        Vector3 wRe = bR;
+                        Vector3 wCe = (wLe + wRe) * 0.5f;
+                        if (!hasLastPole || (wCe - lastPoleCenter).sqrMagnitude >= 4f)
                         {
-                            Vector3 wLe = bL;
-                            Vector3 wRe = bR;
-                            Vector3 wCe = (wLe + wRe) * 0.5f;
-                            if (!hasLastPole || (wCe - lastPoleCenter).sqrMagnitude >= 4f)
-                            {
-                                Vector3 baseEnd = new Vector3(
-                                    wCe.x + rightSeg.x * wp.poleOffset * sideSign,
-                                    wp.poleGroundY,
-                                    wCe.z + rightSeg.z * wp.poleOffset * sideSign);
-                                PlaceOrSharePole(
-                                    placedPoles, wp, "Pole_" + i + "_end",
-                                    baseEnd, wLe, wRe, wCe,
-                                    poleConcrete, poleMetal, poleInsulator, wpGo.transform);
-                                hasLastPole = true;
-                                lastPoleCenter = wCe;
-                            }
+                            PlacePoleSlot(scene, placedPoles, wp, "Pole_" + i + "_end",
+                                wCe, rightSeg, sideSign, bothSides,
+                                wLe, wRe, poleConcrete, poleMetal, poleInsulator, wpGo.transform);
+                            hasLastPole = true;
+                            lastPoleCenter = wCe;
                         }
                     }
                 }
@@ -5027,6 +5227,25 @@ namespace MTS_SceneEditor
                 }
             }
 
+            // Маркеры-опоры КС (клик выбирает опору; гизмо вращает/двигает её, Del убирает).
+            Material matPoleMk = CreateMaterial(new Color(0.95f, 0.68f, 0.18f), 0.15f, null);
+            Material matPoleMkSel = CreateMaterial(new Color(1.0f, 0.95f, 0.25f), 0.15f, null);
+            for (int pi = 0; pi < _poleInfos.Count; pi++)
+            {
+                PoleInfo pole = _poleInfos[pi];
+                if (pole == null) continue;
+                bool selPole = (_selectedKind == EntityKind.WirePole && string.Equals(_selectedOwnerId, pole.key, StringComparison.OrdinalIgnoreCase));
+                var pm = new GameObject("PoleMk_" + pole.name);
+                pm.transform.SetParent(_gizmosRoot.transform, false);
+                pm.transform.position = pole.basePos + Vector3.up * 0.55f;
+                pm.transform.rotation = Quaternion.Euler(0f, pole.yawDeg, 0f);
+                float ps = selPole ? 0.62f : 0.42f;
+                pm.transform.localScale = new Vector3(ps, ps, ps);
+                MeshPrimitives.AttachMesh(pm, _boxMesh, selPole ? matPoleMkSel : matPoleMk, true);
+                TagEntity(pm, EntityKind.WirePole, pole.key, pi);
+                _liveGizmoMarkers["pl:" + pole.key] = pm;
+            }
+
             // Компактный маркер-ромбик над стрелкой (не загораживает саму 3D-модель контактной стрелки!)
             Material matSwitch = CreateMaterial(new Color(1.0f, 0.56f, 0.10f), 0.15f, null);
             Material matSwitchSel = CreateMaterial(new Color(1.0f, 0.90f, 0.15f), 0.15f, null);
@@ -5082,6 +5301,24 @@ namespace MTS_SceneEditor
             r.index = index;
         }
 
+        public class PoleInfo
+        {
+            public string key;
+            public string ownerWireId;
+            public string name;
+            public Vector3 nominal;   // основание без поворота (это хранится в сцене)
+            public Vector3 basePos;   // итоговое основание с учётом поворота
+            public Vector3 anchor;    // точка КС — вокруг неё вращается опора
+            public float yawDeg;
+            public bool moved;
+            public bool removed;
+        }
+
+        public List<PoleInfo> GetPoleInfos()
+        {
+            return _poleInfos;
+        }
+
         private class PlacedPole
         {
             public GameObject root;
@@ -5091,7 +5328,195 @@ namespace MTS_SceneEditor
             public int arms;
         }
 
-        private void PlaceOrSharePole(
+        // Одна «слот-опора» КС: учитывает выбор стороны (одна/обе), ручные правки в scene.wirePoles
+        // (перенос, поворот вокруг точки КС, удаление) и регистрирует опору для гизмо/инспектора.
+        private void PlacePoleSlot(
+            SceneData scene, List<PlacedPole> placedPoles, WirePathData wp, string name,
+            Vector3 wireCenter, Vector3 rightSeg, float sideSign, bool bothSides,
+            Vector3 wireL, Vector3 wireR,
+            Material poleConcrete, Material poleMetal, Material poleInsulator, Transform parent)
+        {
+            for (int si = 0; si < (bothSides ? 2 : 1); si++)
+            {
+                float side = bothSides ? (si == 0 ? 1f : -1f) : sideSign;
+                string slotName = bothSides ? (name + (side > 0f ? "_R" : "_L")) : name;
+                string key = wp.id + "|" + slotName;
+
+                WirePoleData ov = FindPoleOverride(scene, key);
+                if (ov != null && ov.removed) continue;
+
+                Vector3 baseNominal = new Vector3(
+                    wireCenter.x + rightSeg.x * wp.poleOffset * side,
+                    wp.poleGroundY,
+                    wireCenter.z + rightSeg.z * wp.poleOffset * side);
+
+                bool moved = ov != null && ov.moved;
+                if (moved) baseNominal = ov.position.ToUnity();
+                float yaw = ov != null ? ov.yawDeg : 0f;
+                Vector3 anchor = new Vector3(wireCenter.x, wp.poleGroundY, wireCenter.z);
+
+                GameObject root;
+                Vector3 nominalOut = baseNominal;
+                if (moved || Mathf.Abs(yaw) > 0.01f)
+                {
+                    // Правленую пользователем опору не «расшариваем».
+                    Vector3 createBase = moved ? baseNominal : ResolvePoleBase(baseNominal, wireCenter, wireCenter.y, baseNominal.y);
+                    if (moved)
+                    {
+                        float gy; bool onRoadM;
+                        if (ProbeGroundAtXZ(createBase.x, createBase.z, wireCenter.y, out gy, out onRoadM))
+                            createBase.y = gy;
+                    }
+                    root = MeshPrimitives.CreatePoleWithArm(
+                        slotName, createBase, wireL, wireR,
+                        poleConcrete, poleMetal, poleInsulator,
+                        _boxMesh, _cylinderMesh, parent);
+                    nominalOut = root != null ? root.transform.position : createBase;
+                    if (root != null && Mathf.Abs(yaw) > 0.01f)
+                    {
+                        // Поворот всей опоры вокруг точки КС: основание уезжает по дуге,
+                        // а сама мачта доворачивается, поэтому консоль по-прежнему держит провод.
+                        Vector3 rotated = SceneMath.OrbitY(root.transform.position, anchor, yaw);
+                        rotated.y = root.transform.position.y;
+                        root.transform.position = rotated;
+                        root.transform.rotation = Quaternion.Euler(0f, yaw, 0f);
+                    }
+                    if (placedPoles != null && root != null)
+                    {
+                        placedPoles.Add(new PlacedPole
+                        {
+                            root = root,
+                            basePos = root.transform.position,
+                            lastWireCenter = wireCenter,
+                            ownerWireId = wp.id,
+                            arms = 1
+                        });
+                    }
+                }
+                else
+                {
+                    root = PlaceOrSharePole(
+                        placedPoles, wp, slotName,
+                        baseNominal, wireL, wireR, wireCenter,
+                        poleConcrete, poleMetal, poleInsulator, parent);
+                    if (root != null) nominalOut = root.transform.position;
+                }
+
+                if (root != null)
+                {
+                    // Общий столб (2 линии на 1 опору) не должен получить две метки и две записи:
+                    // если у него уже есть метка опоры — это та же опора, второй слот не заводим.
+                    EditorEntityRef existingRef = root.GetComponent<EditorEntityRef>();
+                    if (existingRef != null && existingRef.kind == EntityKind.WirePole) continue;
+                    if (existingRef == null)
+                    {
+                        var pr = root.AddComponent<EditorEntityRef>();
+                        pr.kind = EntityKind.WirePole;
+                        pr.ownerId = key;
+                        pr.index = -1;
+                    }
+                    _livePoleObjects[key] = root;
+                }
+                PoleInfo existing = FindPoleInfo(key);
+                if (existing != null) _poleInfos.Remove(existing);
+                _poleInfos.Add(new PoleInfo
+                {
+                    key = key,
+                    ownerWireId = wp.id,
+                    name = slotName,
+                    nominal = nominalOut,
+                    basePos = root != null ? root.transform.position : nominalOut,
+                    anchor = anchor,
+                    yawDeg = yaw,
+                    moved = moved,
+                    removed = false
+                });
+            }
+        }
+
+        private static WirePoleData FindPoleOverride(SceneData scene, string key)
+        {
+            if (scene == null || scene.wirePoles == null) return null;
+            for (int i = 0; i < scene.wirePoles.Count; i++)
+            {
+                WirePoleData p = scene.wirePoles[i];
+                if (p != null && string.Equals(p.key, key, StringComparison.OrdinalIgnoreCase)) return p;
+            }
+            return null;
+        }
+
+        public PoleInfo FindPoleInfo(string key)
+        {
+            for (int i = 0; i < _poleInfos.Count; i++)
+            {
+                if (string.Equals(_poleInfos[i].key, key, StringComparison.OrdinalIgnoreCase)) return _poleInfos[i];
+            }
+            return null;
+        }
+
+        public bool RemovePole(string key)
+        {
+            if (ActiveSceneData == null || string.IsNullOrEmpty(key)) return false;
+            PoleInfo pi = FindPoleInfo(key);
+            WirePoleData pd = EnsurePoleOverride(key, pi);
+            if (pd == null) return false;
+            pd.removed = true;
+            SceneStorage.Save(ActiveSceneData);
+            RebuildGeometryOnly(true);
+            LastStatus = "Опора КС удалена (Ctrl+Z — вернуть).";
+            return true;
+        }
+
+        public bool ResetPoleEdit(string key)
+        {
+            if (ActiveSceneData == null || string.IsNullOrEmpty(key)) return false;
+            for (int i = ActiveSceneData.wirePoles.Count - 1; i >= 0; i--)
+            {
+                WirePoleData pd = ActiveSceneData.wirePoles[i];
+                if (pd != null && string.Equals(pd.key, key, StringComparison.OrdinalIgnoreCase))
+                    ActiveSceneData.wirePoles.RemoveAt(i);
+            }
+            SceneStorage.Save(ActiveSceneData);
+            RebuildGeometryOnly(true);
+            LastStatus = "Опора КС возвращена в исходное положение.";
+            return true;
+        }
+
+        public bool RotatePole(string key, float deltaYawDeg)
+        {
+            if (ActiveSceneData == null || string.IsNullOrEmpty(key)) return false;
+            PoleInfo pi = FindPoleInfo(key);
+            WirePoleData pd = EnsurePoleOverride(key, pi);
+            if (pd == null) return false;
+            pd.yawDeg = Mathf.Repeat(pd.yawDeg + deltaYawDeg + 180f, 360f) - 180f;
+            SceneStorage.Save(ActiveSceneData);
+            RebuildGeometryOnly(true);
+            LastStatus = "Опора КС повёрнута вокруг точки КС: " + pd.yawDeg.ToString("0") + "°";
+            return true;
+        }
+
+        private WirePoleData EnsurePoleOverride(string key, PoleInfo pi)
+        {
+            WirePoleData pd = FindPoleOverride(ActiveSceneData, key);
+            if (pd == null)
+            {
+                pd = new WirePoleData
+                {
+                    id = SceneId.New("pole"),
+                    key = key,
+                    wireId = pi != null ? pi.ownerWireId : "",
+                    name = pi != null ? pi.name : "Опора КС",
+                    position = pi != null ? Vec3.FromUnity(pi.nominal) : new Vec3(0f, 0f, 0f),
+                    moved = pi != null && pi.moved,
+                    yawDeg = pi != null ? pi.yawDeg : 0f,
+                    removed = false
+                };
+                ActiveSceneData.wirePoles.Add(pd);
+            }
+            return pd;
+        }
+
+        private GameObject PlaceOrSharePole(
             List<PlacedPole> placedPoles, WirePathData wp, string name,
             Vector3 basePos, Vector3 wireL, Vector3 wireR, Vector3 wireCenter,
             Material poleConcrete, Material poleMetal, Material poleInsulator, Transform parent)
@@ -5125,7 +5550,7 @@ namespace MTS_SceneEditor
                         best.root.transform, best.basePos, wireL, wireR,
                         poleMetal, poleInsulator, _boxMesh, _cylinderMesh,
                         "Arm_" + wp.name + "_" + best.arms);
-                    return;
+                    return best.root;
                 }
             }
 
@@ -5148,6 +5573,7 @@ namespace MTS_SceneEditor
                     arms = 1
                 });
             }
+            return go;
         }
 
         private static List<MeshCollider> CollectSwitchColliders(

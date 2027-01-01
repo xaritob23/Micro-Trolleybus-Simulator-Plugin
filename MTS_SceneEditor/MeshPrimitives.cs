@@ -296,41 +296,64 @@ namespace MTS_SceneEditor
 
         public static Mesh BuildMarkingsMesh(List<Vector3> pts, bool closed, float lineWidth, float yOffset, float dashLen, float gapLen)
         {
+            return BuildMarkingsMesh(pts, closed, lineWidth, yOffset, dashLen, gapLen, 2, 0f);
+        }
+
+        // Разметка с учётом числа полос:
+        // lanes <= 1  — только краевые линии;
+        // lanes == 2  — прерывистая осевая + краевые;
+        // lanes >= 3  — двойная сплошная осевая + прерывистые разделители полос + краевые.
+        public static Mesh BuildMarkingsMesh(
+            List<Vector3> pts, bool closed, float lineWidth, float yOffset,
+            float dashLen, float gapLen, int lanes, float roadWidth)
+        {
             if (pts == null || pts.Count < 2) return null;
             int n = pts.Count;
-            int segs = closed ? n : n - 1;
-            float hw = lineWidth * 0.5f;
 
             var verts = new List<Vector3>();
             var norms = new List<Vector3>();
             var uvs = new List<Vector2>();
             var tris = new List<int>();
 
-            for (int i = 0; i < segs; i++)
+            float hw = lineWidth * 0.5f;
+            var rights = new List<Vector3>(n);
+            for (int i = 0; i < n; i++)
             {
-                Vector3 a = pts[i];
-                Vector3 b = pts[(i + 1) % n];
-                Vector3 delta = b - a;
-                float len = delta.magnitude;
-                if (len < 0.2f) continue;
-                Vector3 fwd = delta / len;
-                Vector3 right = Vector3.Cross(Vector3.up, fwd).normalized;
+                Vector3 r = ComputeMiterRight(pts, i, closed);
+                r.y = 0f;
+                if (r.sqrMagnitude < 1e-6f) r = Vector3.right;
+                rights.Add(r);
+            }
 
-                float d = 0f;
-                float period = dashLen + gapLen;
-                while (d < len)
+            if (roadWidth <= 1f)
+            {
+                // Старый режим: одна прерывистая осевая линия
+                AddMarkingTrack(verts, norms, uvs, tris, pts, rights, closed, 0f, hw, yOffset, dashLen, gapLen, true);
+            }
+            else
+            {
+                int lc = Mathf.Max(1, lanes);
+                float edgeInset = Mathf.Max(0.28f, lineWidth * 2.2f);
+                float edgeLat = Mathf.Max(0.4f, roadWidth * 0.5f - edgeInset);
+                AddMarkingTrack(verts, norms, uvs, tris, pts, rights, closed, edgeLat, hw * 0.85f, yOffset, 0f, 0f, false);
+                AddMarkingTrack(verts, norms, uvs, tris, pts, rights, closed, -edgeLat, hw * 0.85f, yOffset, 0f, 0f, false);
+
+                if (lc == 2)
                 {
-                    float dEnd = Mathf.Min(d + dashLen, len);
-                    if (dEnd - d > 0.25f)
+                    AddMarkingTrack(verts, norms, uvs, tris, pts, rights, closed, 0f, hw, yOffset, dashLen, gapLen, true);
+                }
+                else if (lc >= 3)
+                {
+                    float dbl = Mathf.Max(0.11f, hw * 1.4f);
+                    AddMarkingTrack(verts, norms, uvs, tris, pts, rights, closed, dbl, hw * 0.8f, yOffset, 0f, 0f, false);
+                    AddMarkingTrack(verts, norms, uvs, tris, pts, rights, closed, -dbl, hw * 0.8f, yOffset, 0f, 0f, false);
+                    float step = (edgeLat * 2f) / lc;
+                    for (int k = 1; k < lc; k++)
                     {
-                        Vector3 p0 = a + fwd * d + Vector3.up * yOffset;
-                        Vector3 p1 = a + fwd * dEnd + Vector3.up * yOffset;
-                        AddQuad(verts, norms, uvs, tris,
-                            p0 - right * hw, p1 - right * hw,
-                            p1 + right * hw, p0 + right * hw,
-                            Vector3.up);
+                        float lat = -edgeLat + step * k;
+                        if (Mathf.Abs(lat) < 0.25f) continue;
+                        AddMarkingTrack(verts, norms, uvs, tris, pts, rights, closed, lat, hw, yOffset, dashLen, gapLen, true);
                     }
-                    d += period;
                 }
             }
 
@@ -344,6 +367,77 @@ namespace MTS_SceneEditor
             mesh.SetTriangles(tris, 0, true);
             mesh.RecalculateBounds();
             return mesh;
+        }
+
+        // Полоса разметки вдоль полилинии со смещением lateral. dashed=true — прерывистая (фаза
+        // считается по всей длине линии, поэтому дуги и повороты не «рвут» рисунок).
+        private static void AddMarkingTrack(
+            List<Vector3> verts, List<Vector3> norms, List<Vector2> uvs, List<int> tris,
+            List<Vector3> pts, List<Vector3> rights, bool closed,
+            float lateral, float halfWidth, float yOffset,
+            float dashLen, float gapLen, bool dashed)
+        {
+            int n = pts.Count;
+            int segs = closed ? n : n - 1;
+            Vector3 up = Vector3.up * yOffset;
+
+            if (!dashed || dashLen <= 0.01f)
+            {
+                for (int i = 0; i < segs; i++)
+                {
+                    int j = (i + 1) % n;
+                    Vector3 r0 = rights[i];
+                    Vector3 r1 = rights[j];
+                    Vector3 a = pts[i] + r0 * lateral + up;
+                    Vector3 b = pts[j] + r1 * lateral + up;
+                    if ((b - a).sqrMagnitude < 1e-5f) continue;
+                    AddQuad(verts, norms, uvs, tris,
+                        a - r0 * halfWidth, b - r1 * halfWidth,
+                        b + r1 * halfWidth, a + r0 * halfWidth, Vector3.up);
+                }
+                return;
+            }
+
+            bool inDash = true;
+            float nextBoundary = dashLen;
+            float walked = 0f;
+            for (int i = 0; i < segs; i++)
+            {
+                int j = (i + 1) % n;
+                Vector3 r0 = rights[i];
+                Vector3 r1 = rights[j];
+                Vector3 a = pts[i] + r0 * lateral + up;
+                Vector3 b = pts[j] + r1 * lateral + up;
+                Vector3 delta = b - a;
+                float len = delta.magnitude;
+                if (len < 0.05f) continue;
+                Vector3 fwd = delta / len;
+                float pos = 0f;
+                int guard = 0;
+                while (pos < len - 1e-3f && guard++ < 400)
+                {
+                    float step = Mathf.Min(len - pos, Mathf.Max(0.02f, nextBoundary - walked));
+                    if (inDash && step > 0.12f)
+                    {
+                        float t0 = pos / len;
+                        float t1 = (pos + step) / len;
+                        Vector3 p0 = a + fwd * pos;
+                        Vector3 p1 = a + fwd * (pos + step);
+                        Vector3 rr0 = Vector3.Lerp(r0, r1, t0);
+                        Vector3 rr1 = Vector3.Lerp(r0, r1, t1);
+                        AddQuad(verts, norms, uvs, tris,
+                            p0 - rr0 * halfWidth, p1 - rr1 * halfWidth,
+                            p1 + rr1 * halfWidth, p0 + rr0 * halfWidth, Vector3.up);
+                    }
+                    pos += step;
+                    walked += step;
+                    if (walked >= nextBoundary - 1e-4f)
+                    {
+                        inDash = !inDash;
+                        nextBoundary += inDash ? dashLen : Mathf.Max(0.05f, gapLen);
+                    }
+                }
+            }
         }
 
         public static Vector3 ComputeMiterRight(List<Vector3> pts, int i, bool closed)
@@ -385,8 +479,10 @@ namespace MTS_SceneEditor
         // Бесшовная процедурная текстура земли (трава / бетон / асфальт / гравий / сетка) без внешних PNG.
         public static Texture2D CreateGroundTexture(string preset, int size, Color baseColor, bool addGrid)
         {
-            int s = Mathf.Clamp(size, 64, 512);
+            int s = Mathf.Clamp(size, 64, 1024);
             string p = string.IsNullOrEmpty(preset) ? "grass" : preset.Trim().ToLowerInvariant();
+            if (p == "road" || p == "doroga" || p == "asfalt") p = "asphalt";
+            if (p == "trotuar" || p == "pavement" || p == "tile") p = "concrete";
             var tex = new Texture2D(s, s, TextureFormat.RGBA32, true);
             tex.name = "GroundTex_" + p;
             var pixels = new Color[s * s];
@@ -400,32 +496,42 @@ namespace MTS_SceneEditor
 
                     if (p == "grass")
                     {
-                        float n1 = TileHash(x, y, s, 8, 17);
-                        float n2 = TileHash(x, y, s, 24, 53);
-                        float n3 = PixelHash(x, y, 101);
-                        float blade = (n1 * 0.45f + n2 * 0.35f + n3 * 0.20f) - 0.5f;
-                        // Лёгкие вариации тёплого и прохладного зелёного, как реальный газон
-                        float warm = (TileHash(x, y, s, 16, 211) - 0.5f) * 0.08f;
+                        // Многослойный газон: крупные пятна + средние кочки + тонкие травинки
+                        float n1 = TileHash(x, y, s, 6, 17);
+                        float n2 = TileHash(x, y, s, 22, 53);
+                        float n3 = TileHash(x, y, s, 72, 97);
+                        float grain = PixelHash(x, y, 101);
+                        float blade = (n1 * 0.34f + n2 * 0.30f + n3 * 0.20f + grain * 0.16f) - 0.5f;
+                        float warm = (TileHash(x, y, s, 14, 211) - 0.5f) * 0.10f;
+                        // Травинки: короткие светлые/тёмные штрихи по диагонали
+                        float bladeTip = TileHash(x + (y >> 1), y - (x >> 2), s, 96, 311);
+                        float tip = bladeTip > 0.78f ? (bladeTip - 0.78f) * 1.5f : 0f;
+                        float dark = bladeTip < 0.16f ? (0.16f - bladeTip) * 1.6f : 0f;
                         c = new Color(
-                            Mathf.Clamp01(baseColor.r + blade * 0.16f + warm),
-                            Mathf.Clamp01(baseColor.g + blade * 0.20f + warm * 0.5f),
-                            Mathf.Clamp01(baseColor.b + blade * 0.10f - warm * 0.4f),
+                            Mathf.Clamp01(baseColor.r + blade * 0.20f + warm + tip * 0.10f - dark * 0.06f),
+                            Mathf.Clamp01(baseColor.g + blade * 0.26f + warm * 0.45f + tip * 0.16f - dark * 0.09f),
+                            Mathf.Clamp01(baseColor.b + blade * 0.12f - warm * 0.45f + tip * 0.05f - dark * 0.03f),
                             1f);
-                        if (n3 > 0.965f) c = Color.Lerp(c, new Color(0.56f, 0.62f, 0.34f, 1f), 0.35f);
-                        if (n3 < 0.03f) c = Color.Lerp(c, baseColor * 0.68f, 0.45f);
+                        if (grain > 0.972f) c = Color.Lerp(c, new Color(0.62f, 0.68f, 0.36f, 1f), 0.34f);
+                        if (grain < 0.026f) c = Color.Lerp(c, baseColor * 0.62f, 0.42f);
                     }
                     else if (p == "asphalt")
                     {
-                        float coarse = TileHash(x, y, s, 16, 37) - 0.5f;
+                        // Асфальт: неравномерные пятна износа + зернистость щебня + мелкие выбоины
+                        float coarse = TileHash(x, y, s, 5, 37) - 0.5f;
+                        float mid = TileHash(x, y, s, 18, 71) - 0.5f;
                         float fine = PixelHash(x, y, 73) - 0.5f;
                         float speck = PixelHash(x, y, 193);
-                        float dv = coarse * 0.10f + fine * 0.12f;
-                        if (speck > 0.93f) dv += 0.10f;
-                        else if (speck < 0.06f) dv -= 0.08f;
+                        float speck2 = PixelHash(x, y, 331);
+                        float dv = coarse * 0.055f + mid * 0.075f + fine * 0.085f;
+                        if (speck > 0.945f) dv += 0.115f;
+                        else if (speck < 0.055f) dv -= 0.095f;
+                        if (speck2 > 0.965f) dv += 0.07f;
+                        else if (speck2 < 0.035f) dv -= 0.06f;
                         c = new Color(
                             Mathf.Clamp01(baseColor.r + dv),
-                            Mathf.Clamp01(baseColor.g + dv),
-                            Mathf.Clamp01(baseColor.b + dv * 1.04f),
+                            Mathf.Clamp01(baseColor.g + dv * 1.005f),
+                            Mathf.Clamp01(baseColor.b + dv * 1.03f),
                             1f);
                     }
                     else if (p == "concrete")
@@ -435,7 +541,9 @@ namespace MTS_SceneEditor
                         int ly = y % half;
                         int cellSeed = ((x / half) * 7 + (y / half) * 13);
                         float slabShift = (PixelHash(cellSeed, 11, 29) - 0.5f) * 0.06f;
-                        float grain = (TileHash(x, y, s, 16, 41) - 0.5f) * 0.07f + (PixelHash(x, y, 89) - 0.5f) * 0.06f;
+                        float grain = (TileHash(x, y, s, 14, 41) - 0.5f) * 0.07f
+                            + (TileHash(x, y, s, 40, 149) - 0.5f) * 0.045f
+                            + (PixelHash(x, y, 89) - 0.5f) * 0.07f;
                         float dv = slabShift + grain;
                         c = new Color(
                             Mathf.Clamp01(baseColor.r + dv),
@@ -449,10 +557,11 @@ namespace MTS_SceneEditor
                     }
                     else if (p == "gravel")
                     {
-                        float patch = TileHash(x, y, s, 12, 61) - 0.5f;
+                        float patch = TileHash(x, y, s, 10, 61) - 0.5f;
+                        float pebble = TileHash(x, y, s, 44, 91) - 0.5f;
                         float stone = PixelHash(x, y, 137);
                         float warm = (TileHash(x, y, s, 20, 179) - 0.5f) * 0.10f;
-                        float dv = patch * 0.14f + (stone - 0.5f) * 0.18f;
+                        float dv = patch * 0.15f + pebble * 0.12f + (stone - 0.5f) * 0.20f;
                         c = new Color(
                             Mathf.Clamp01(baseColor.r + dv + warm),
                             Mathf.Clamp01(baseColor.g + dv + warm * 0.6f),
@@ -484,8 +593,8 @@ namespace MTS_SceneEditor
             tex.SetPixels(pixels);
             tex.Apply(true);
             tex.wrapMode = TextureWrapMode.Repeat;
-            tex.filterMode = FilterMode.Bilinear;
-            tex.anisoLevel = 8;
+            tex.filterMode = FilterMode.Trilinear;
+            tex.anisoLevel = 16;
             return tex;
         }
 

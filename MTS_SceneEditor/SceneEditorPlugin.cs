@@ -262,6 +262,9 @@ namespace MTS_SceneEditor
 
             if (_host == null || !_host.IsInCustomScene || !_host.IsEditMode || _host.IsBuilding) return;
 
+            // Авто-шаг отмены для правок в инспекторе (слайдеры/поля/тогглы не вызывают PushUndo).
+            SceneStorage.AutoSnapshot(_host.ActiveSceneData);
+
             UpdateFlyCamera();
             UpdateEditorHotkeys();
             if (!UpdateGizmoInput())
@@ -437,6 +440,11 @@ namespace MTS_SceneEditor
                 else if (Input.GetKeyDown(KeyCode.V)) PasteFromClipboard(_host.ActiveSceneData);
                 else if (Input.GetKeyDown(KeyCode.X)) CutSelectedToClipboard(_host.ActiveSceneData);
                 else if (Input.GetKeyDown(KeyCode.D)) DuplicateSelected(_host.ActiveSceneData);
+            }
+            if (_selKind == EntityKind.WirePole && !typing && _host != null)
+            {
+                if (Input.GetKeyDown(KeyCode.LeftBracket)) _host.RotatePole(_selOwnerId, -15f);
+                else if (Input.GetKeyDown(KeyCode.RightBracket)) _host.RotatePole(_selOwnerId, 15f);
             }
             if (Input.GetKeyDown(KeyCode.Delete) && !typing)
             {
@@ -817,7 +825,7 @@ namespace MTS_SceneEditor
                     center = hitC;
                     yaw = hitYaw;
                     // Ширина перекрёстка = максимум ширин двух дорог + запас
-                    float wMax = Mathf.Max(a != null ? a.width : 7.5f, b != null ? b.width : 7.5f);
+                    float wMax = Mathf.Max(a != null ? SceneMath.RoadWidth(a) : 7.5f, b != null ? SceneMath.RoadWidth(b) : 7.5f);
                     size = Mathf.Max(size, wMax + _intersectionPad * 2f);
                 }
             }
@@ -1150,9 +1158,14 @@ namespace MTS_SceneEditor
             cur.objects = restored.objects;
             cur.stops = restored.stops;
             cur.routes = restored.routes;
+            cur.wirePoles = restored.wirePoles ?? new List<WirePoleData>();
             cur.hiddenObjects = restored.hiddenObjects ?? new List<string>();
             _host.ApplyRestoredHiddenObjects();
             _host.RebuildGeometryOnly(true);
+            // После отката снимаем выделение, если сущность исчезла (иначе гизмо висит в воздухе).
+            if (_selKind == EntityKind.WirePole && _host.FindPoleInfo(_selOwnerId) == null)
+                SelectEntity(EntityKind.None, "", -1);
+            _numBuf.Clear();
         }
 
         private void SaveActiveScene()
@@ -1457,6 +1470,18 @@ namespace MTS_SceneEditor
         {
             SceneData data = _host != null ? _host.ActiveSceneData : null;
             if (data == null || _selKind == EntityKind.None) return;
+
+            // Опора КС: Del убирает её со сцены (правка хранится в scene.json, Ctrl+Z возвращает).
+            if (_selKind == EntityKind.WirePole)
+            {
+                if (_host != null && !string.IsNullOrEmpty(_selOwnerId))
+                {
+                    SceneStorage.PushUndo(data);
+                    _host.RemovePole(_selOwnerId);
+                    SelectEntity(EntityKind.None, "", -1);
+                }
+                return;
+            }
 
             // Родный объект сцены: Del скрывает его (сохраняется в scene.json и применяется при загрузке)
             if (_selKind == EntityKind.NativeObject)
@@ -2026,6 +2051,7 @@ namespace MTS_SceneEditor
 
             GUILayout.Label("Камера: ПКМ + WASD/QE | Shift быстрее | Колесо — скорость (" + _camSpeed.ToString("0") + ")", _subStyle);
             GUILayout.Label("Буфер обмена: Ctrl+C / Ctrl+V / Ctrl+X / Ctrl+D (дубль) | Ctrl+Z — отмена, Ctrl+S — сохранить", _subStyle);
+            GUILayout.Label("Опоры КС: клик по оранжевому кубику — выбрать; 2/R — вращать, 1/G — двигать; Del — удалить; [ и ] — поворот на 15°.", _subStyle);
             GUILayout.Space(4f);
             GUILayout.Label("Активный инструмент (ЛКМ по сцене):", _headerStyle);
 
@@ -2409,6 +2435,7 @@ namespace MTS_SceneEditor
             else if (_selKind == EntityKind.Stop) DrawStopInspector(data, FindStop(data, _selOwnerId));
             else if (_selKind == EntityKind.RouteWaypoint) DrawRouteInspector(data, FindRoute(data, _selOwnerId));
             else if (_selKind == EntityKind.Spawn) DrawSpawnFields(data.spawn);
+            else if (_selKind == EntityKind.WirePole) DrawPoleInspector();
             else if (_selKind == EntityKind.NativeObject) DrawNativeInspector();
             else GUILayout.Label("Ничего не выбрано. Кликните объект инструментом «Выбор» или выберите из списка ниже.", _subStyle);
 
@@ -2464,6 +2491,7 @@ namespace MTS_SceneEditor
             GUILayout.EndHorizontal();
 
             g.showGrid = GUILayout.Toggle(g.showGrid, "Накладывать сетку поверх");
+            DrawGameTexturePicker(g.gameTextureKey, k => { g.gameTextureKey = k; g.color = new Col4(1f, 1f, 1f, 1f); _host.RebuildGeometryOnly(true); });
             g.sizeX = FloatField("Размер X", g.sizeX);
             g.sizeZ = FloatField("Размер Z", g.sizeZ);
             g.y = FloatField("Высота Y", g.y);
@@ -2512,12 +2540,44 @@ namespace MTS_SceneEditor
             if (rp == null) return;
             GUILayout.Label("Дорога (RoadPath): " + rp.name, _headerStyle);
             rp.name = TextRow("Имя:", rp.name);
-            rp.width = FloatSlider("Ширина", rp.width, 3f, 24f);
+            GUILayout.Label("Число полос:", _subStyle);
+            GUILayout.BeginHorizontal();
+            if (SelectableChip("Вручную", rp.lanes <= 0)) { rp.lanes = 0; _host.RebuildGeometryOnly(true); }
+            if (SelectableChip("1 полоса", rp.lanes == 1)) { rp.lanes = 1; rp.width = rp.laneWidth; _host.RebuildGeometryOnly(true); }
+            if (SelectableChip("2 полосы", rp.lanes == 2)) { rp.lanes = 2; rp.width = rp.laneWidth * 2f; _host.RebuildGeometryOnly(true); }
+            if (SelectableChip("3 полосы", rp.lanes == 3)) { rp.lanes = 3; rp.width = rp.laneWidth * 3f; _host.RebuildGeometryOnly(true); }
+            GUILayout.EndHorizontal();
+            GUILayout.BeginHorizontal();
+            if (SelectableChip("4 полосы", rp.lanes == 4)) { rp.lanes = 4; rp.width = rp.laneWidth * 4f; _host.RebuildGeometryOnly(true); }
+            if (SelectableChip("5 полос", rp.lanes == 5)) { rp.lanes = 5; rp.width = rp.laneWidth * 5f; _host.RebuildGeometryOnly(true); }
+            if (SelectableChip("6 полос", rp.lanes == 6)) { rp.lanes = 6; rp.width = rp.laneWidth * 6f; _host.RebuildGeometryOnly(true); }
+            if (GUILayout.Button("Применить", GUILayout.Height(22f))) _host.RebuildGeometryOnly(true);
+            GUILayout.EndHorizontal();
+            if (rp.lanes > 0)
+            {
+                rp.laneWidth = FloatSlider("Ширина полосы", rp.laneWidth, 2.5f, 4.5f);
+                rp.width = rp.lanes * rp.laneWidth;
+                GUILayout.Label("Итоговая ширина: " + rp.width.ToString("0.##") + " м (" + rp.lanes + " полос)", _subStyle);
+            }
+            else
+            {
+                rp.width = FloatSlider("Ширина", rp.width, 3f, 24f);
+            }
+            GUILayout.Space(4f);
+            GUILayout.Label("Форма (дуга между точками):", _headerStyle);
+            rp.arcBend = FloatSlider("Изгиб дуги (м)", rp.arcBend, -40f, 40f);
+            rp.arcSubdivisions = Mathf.RoundToInt(FloatSlider("Сегментов дуги", rp.arcSubdivisions, 2f, 24f));
+            if (Mathf.Abs(rp.arcBend) > 0.01f)
+                GUILayout.Label("Дорога идёт дугой: середина пролёта смещена " + (rp.arcBend > 0f ? "вправо" : "влево")
+                    + " на " + Mathf.Abs(rp.arcBend).ToString("0.#") + " м.", _subStyle);
+            else
+                GUILayout.Label("Изгиб = 0 — прямая между точками. Сдвиньте ползунок, чтобы дорога шла дугой.", _subStyle);
             rp.thickness = FloatSlider("Толщина", rp.thickness, 0.05f, 1f);
             rp.closedLoop = GUILayout.Toggle(rp.closedLoop, "Замкнутое кольцо");
             rp.smoothCorners = GUILayout.Toggle(rp.smoothCorners, "Сгладить углы (Catmull-Rom)");
             rp.hasCurbs = GUILayout.Toggle(rp.hasCurbs, "Бордюры");
-            rp.hasMarkings = GUILayout.Toggle(rp.hasMarkings, "Разметка");
+            rp.hasMarkings = GUILayout.Toggle(rp.hasMarkings, "Разметка по полосам");
+            DrawGameTexturePicker(rp.gameTextureKey, k => { rp.gameTextureKey = k; rp.color = new Col4(1f, 1f, 1f, 1f); _host.RebuildGeometryOnly(true); });
             rp.texturePath = TextRow("PNG:", rp.texturePath);
             rp.color = ColorSliders(rp.color);
             GUILayout.BeginHorizontal();
@@ -2548,6 +2608,7 @@ namespace MTS_SceneEditor
             rs.position = Vec3Row("Pos", rs.position);
             rs.rotation = Vec3Row("Rot", rs.rotation);
             rs.scale = Vec3Row("Scale", rs.scale);
+            DrawGameTexturePicker(rs.gameTextureKey, k => { rs.gameTextureKey = k; rs.color = new Col4(1f, 1f, 1f, 1f); _host.RebuildGeometryOnly(true); });
             rs.texturePath = TextRow("PNG:", rs.texturePath);
             rs.color = ColorSliders(rs.color);
             GUILayout.BeginHorizontal();
@@ -2585,7 +2646,7 @@ namespace MTS_SceneEditor
                         Vector3 b0 = target.points[sb].ToUnity(), b1 = target.points[sb + 1].ToUnity();
                         Vector3 x;
                         if (!SegmentIntersectXZ(a0, a1, b0, b1, out x)) continue;
-                        float wMax = Mathf.Max(a.width, target.width);
+                        float wMax = Mathf.Max(SceneMath.RoadWidth(a), SceneMath.RoadWidth(target));
                         float size = wMax + _intersectionPad * 2f;
                         // Пропускаем дубли: уже есть перекрёсток в пределах 2 м
                         bool dup = false;
@@ -2655,7 +2716,7 @@ namespace MTS_SceneEditor
                                 if ((rp.x - x.x) * (rp.x - x.x) + (rp.z - x.z) * (rp.z - x.z) < 4f) { dup = true; break; }
                             }
                             if (dup) continue;
-                            float wMax = Mathf.Max(a.width, b.width);
+                            float wMax = Mathf.Max(SceneMath.RoadWidth(a), SceneMath.RoadWidth(b));
                             float size = wMax + _intersectionPad * 2f;
                             Vector3 dir = (a1 - a0); dir.y = 0f;
                             float yaw = 0f;
@@ -2711,7 +2772,29 @@ namespace MTS_SceneEditor
             {
                 wp.poleSpacing = FloatSlider("Шаг опор", wp.poleSpacing, 10f, 60f);
                 wp.poleOffset = FloatSlider("Вынос опор", wp.poleOffset, 1.5f, 10f);
-                wp.poleSide = GUILayout.Toggle(wp.poleSide >= 0, "Опоры справа от движения") ? 1 : -1;
+                GUILayout.Label("Сторона опор КС:", _subStyle);
+                GUILayout.BeginHorizontal();
+                if (SelectableChip("Одна", wp.poleSides <= 0)) { wp.poleSides = 0; _host.RebuildGeometryOnly(true); }
+                if (SelectableChip("С обеих сторон", wp.poleSides >= 1)) { wp.poleSides = 1; _host.RebuildGeometryOnly(true); }
+                GUILayout.EndHorizontal();
+                if (wp.poleSides <= 0)
+                {
+                    GUILayout.BeginHorizontal();
+                    if (SelectableChip("Справа от движения", wp.poleSide >= 0 && !wp.autoPoleSide))
+                    {
+                        wp.poleSide = 1; wp.autoPoleSide = false; _host.RebuildGeometryOnly(true);
+                    }
+                    if (SelectableChip("Слева от движения", wp.poleSide < 0 && !wp.autoPoleSide))
+                    {
+                        wp.poleSide = -1; wp.autoPoleSide = false; _host.RebuildGeometryOnly(true);
+                    }
+                    if (SelectableChip("Авто", wp.autoPoleSide))
+                    {
+                        wp.autoPoleSide = true; _host.RebuildGeometryOnly(true);
+                    }
+                    GUILayout.EndHorizontal();
+                }
+                wp.ignoreNativePoles = GUILayout.Toggle(wp.ignoreNativePoles, "Ставить свои опоры даже рядом с родными");
                 wp.shareNearbyPoles = GUILayout.Toggle(wp.shareNearbyPoles, "2 провода КС на 1 столб (объединять близкие)");
                 if (wp.shareNearbyPoles)
                 {
@@ -3242,7 +3325,7 @@ namespace MTS_SceneEditor
         {
             if (rp == null || rp.points.Count < 2) return;
             SceneStorage.PushUndo(data);
-            List<Vector3> pts = SceneMath.ExpandPolyline(rp.points, rp.closedLoop, rp.smoothCorners, rp.curveSubdivisions);
+            List<Vector3> pts = SceneMath.ExpandRoadPath(rp);
             var nodes = new List<Vec3>(pts.Count);
             for (int i = 0; i < pts.Count; i++)
             {
@@ -3257,8 +3340,10 @@ namespace MTS_SceneEditor
                 wireSpacing = 0.34f,
                 autoPoles = true,
                 poleSpacing = 24f,
-                poleOffset = rp.width * 0.5f + 0.85f,
+                poleOffset = SceneMath.RoadWidth(rp) * 0.5f + 0.85f,
                 poleSide = 1,
+                autoPoleSide = false,
+                poleSides = 0,
                 poleGroundY = rp.points[0].y
             };
             data.wirePaths.Add(wp);
@@ -3272,7 +3357,7 @@ namespace MTS_SceneEditor
         {
             if (rp == null || rp.points.Count < 2) return;
             SceneStorage.PushUndo(data);
-            List<Vector3> pts = SceneMath.ExpandPolyline(rp.points, rp.closedLoop, rp.smoothCorners, rp.curveSubdivisions);
+            List<Vector3> pts = SceneMath.ExpandRoadPath(rp);
             var rPts = new List<Vec3>(pts.Count);
             for (int i = 0; i < pts.Count; i++) rPts.Add(Vec3.FromUnity(pts[i] + Vector3.up * 0.35f));
             var rd = new RouteData
@@ -3296,6 +3381,73 @@ namespace MTS_SceneEditor
                 n.y = (float)Math.Round(n.y + dy, 3);
                 wp.nodes[i] = n;
             }
+        }
+
+        // Выбор текстуры, взятой из самой игры (для земли/дорог/плит).
+        private void DrawGameTexturePicker(string currentKey, Action<string> onPick)
+        {
+            if (_host == null) return;
+            List<GameTextureInfo> list = _host.AvailableGameTextures;
+            if (list == null || list.Count == 0) return;
+            GUILayout.Label("Текстуры из игры (как в игре):", _headerStyle);
+            string lastCat = "";
+            int shown = 0;
+            for (int i = 0; i < list.Count && shown < 24; i++)
+            {
+                GameTextureInfo gt = list[i];
+                if (string.IsNullOrEmpty(gt.key)) continue;
+                if (gt.category != lastCat)
+                {
+                    lastCat = gt.category;
+                    GUILayout.Label(lastCat, _subStyle);
+                }
+                bool sel = string.Equals(currentKey, gt.key, StringComparison.OrdinalIgnoreCase);
+                if (SelectableChip((sel ? "► " : "") + gt.label, sel))
+                {
+                    onPick(sel ? "" : gt.key);
+                }
+                shown++;
+            }
+            if (!string.IsNullOrEmpty(currentKey))
+                GUILayout.Label("Выбрано: " + currentKey + " (нажмите ещё раз — снять).", _subStyle);
+        }
+
+        // Инспектор опоры КС: поворот вокруг точки КС, перенос (гизмо), удаление.
+        private void DrawPoleInspector()
+        {
+            if (_host == null) return;
+            SceneRuntimeHost.PoleInfo pi = _host.FindPoleInfo(_selOwnerId);
+            if (pi == null)
+            {
+                GUILayout.Label("Опора КС не найдена (возможно, удалена).", _subStyle);
+                return;
+            }
+            GUILayout.Label("Опора КС: " + pi.name, _headerStyle);
+            GUILayout.Label("Линия КС: " + pi.ownerWireId, _subStyle);
+            GUILayout.Label("Основание: " + Vec3.FromUnity(pi.basePos).ToString(), _subStyle);
+            GUILayout.Label("Поворот вокруг точки КС: " + pi.yawDeg.ToString("0.#") + "°", _subStyle);
+            SceneData pdata = _host.ActiveSceneData;
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("-15°", GUILayout.Height(23f))) { SceneStorage.PushUndo(pdata); _host.RotatePole(pi.key, -15f); }
+            if (GUILayout.Button("+15°", GUILayout.Height(23f))) { SceneStorage.PushUndo(pdata); _host.RotatePole(pi.key, 15f); }
+            if (GUILayout.Button("-45°", GUILayout.Height(23f))) { SceneStorage.PushUndo(pdata); _host.RotatePole(pi.key, -45f); }
+            if (GUILayout.Button("+45°", GUILayout.Height(23f))) { SceneStorage.PushUndo(pdata); _host.RotatePole(pi.key, 45f); }
+            GUILayout.EndHorizontal();
+            GUILayout.Label("Гизмо (2/R или 4) вращает и двигает опору; 1/G — перенос.", _subStyle);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("↺ Сбросить правку"))
+            {
+                SceneStorage.PushUndo(pdata);
+                _host.ResetPoleEdit(pi.key);
+                SelectEntity(EntityKind.None, "", -1);
+            }
+            if (GUILayout.Button("✖ Удалить опору"))
+            {
+                SceneStorage.PushUndo(pdata);
+                _host.RemovePole(pi.key);
+                SelectEntity(EntityKind.None, "", -1);
+            }
+            GUILayout.EndHorizontal();
         }
 
         // ───────────────────────── UI-помощники ─────────────────────────

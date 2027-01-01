@@ -20,6 +20,12 @@ namespace MTS_SceneEditor
 
         private static readonly Stack<string> UndoStack = new Stack<string>();
         private const int MaxUndo = 30;
+        // Авто-снимок для правок в инспекторе (поля/ползунки/тогглы не вызывают PushUndo,
+        // из-за чего Ctrl+Z откатывал сцену к последнему клику — «отмена отменяла всё»).
+        private static string _autoBaseline;
+        private static float _autoLastCheck;
+        private static float _autoLastPush;
+        private static bool _autoCoalesce;
 
         public static void Init(string dllPath)
         {
@@ -306,12 +312,13 @@ namespace MTS_SceneEditor
         public static void ClearUndo()
         {
             UndoStack.Clear();
+            _autoBaseline = null;
+            _autoCoalesce = false;
+            _autoLastPush = 0f;
         }
 
-        public static void PushUndo(SceneData data)
+        private static void PushRaw(string json)
         {
-            if (data == null) return;
-            string json = JsonUtility.ToJson(data, false);
             UndoStack.Push(json);
             if (UndoStack.Count > MaxUndo)
             {
@@ -319,6 +326,43 @@ namespace MTS_SceneEditor
                 UndoStack.Clear();
                 for (int i = MaxUndo - 1; i >= 0; i--) UndoStack.Push(arr[i]);
             }
+        }
+
+        public static void PushUndo(SceneData data)
+        {
+            if (data == null) return;
+            string json = JsonUtility.ToJson(data, false);
+            PushRaw(json);
+            // Явный снимок «до действия»: следующий авто-снимок просто станет новой базой,
+            // чтобы не записать то же состояние второй раз.
+            _autoBaseline = null;
+            _autoCoalesce = false;
+            _autoLastCheck = 0f;
+        }
+
+        // Вызывается каждый кадр из редактора: если сцена изменилась БЕЗ явного PushUndo
+        // (правка в инспекторе, слайдер, тоггл), сохраняем состояние «до» отдельным шагом отмены.
+        // Непрерывный ввод (набор текста, перетаскивание ползунка) склеивается в один шаг.
+        public static void AutoSnapshot(SceneData data)
+        {
+            if (data == null) return;
+            float now = Time.unscaledTime;
+            if (now - _autoLastCheck < 0.8f) return;
+            _autoLastCheck = now;
+
+            string json = JsonUtility.ToJson(data, false);
+            if (_autoBaseline == null)
+            {
+                _autoBaseline = json;
+                return;
+            }
+            if (json == _autoBaseline) return;
+
+            bool coalesce = _autoCoalesce && (now - _autoLastPush) < 3.0f;
+            if (!coalesce) PushRaw(_autoBaseline);
+            _autoBaseline = json;
+            _autoCoalesce = true;
+            _autoLastPush = now;
         }
 
         public static bool CanUndo
@@ -330,6 +374,8 @@ namespace MTS_SceneEditor
         {
             if (UndoStack.Count == 0) return null;
             string json = UndoStack.Pop();
+            _autoBaseline = null;
+            _autoCoalesce = false;
             SceneData data = JsonUtility.FromJson<SceneData>(json);
             if (data != null) data.EnsureLists();
             return data;
