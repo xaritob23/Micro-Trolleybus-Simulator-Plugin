@@ -1763,6 +1763,7 @@ namespace MTS_CustomTrolley
                 case AlphaMode.Transparent:
                     // Переключаем на Standard шейдер с режимом Transparent
                     // Позволяет видеть объекты за полупрозрачной поверхностью
+                    // ZWrite оставляем включённым чтобы не ломать рендеринг других объектов
                     {
                         Shader std = Shader.Find("Standard");
                         Logger.LogInfo($"[AlphaMode] Ищем Standard шейдер: {(std != null ? "НАЙДЕН" : "НЕ НАЙДЕН")}");
@@ -1793,10 +1794,10 @@ namespace MTS_CustomTrolley
                         mat.SetFloat("_Mode", 3f);
                         mat.SetFloat("_SrcBlend", (float)UnityEngine.Rendering.BlendMode.SrcAlpha);
                         mat.SetFloat("_DstBlend", (float)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);
-                        mat.SetFloat("_ZWrite", 0f);
+                        mat.SetFloat("_ZWrite", 1f); // Оставляем включённым чтобы не ломать другие объекты
                         mat.renderQueue = 3000;
                         mat.SetOverrideTag("RenderType", "Transparent");
-                        Logger.LogInfo($"[AlphaMode] Transparent: _Mode=3, renderQueue=3000, ZWrite=0");
+                        Logger.LogInfo($"[AlphaMode] Transparent: _Mode=3, renderQueue=3000, ZWrite=1 (безопасный режим)");
                     }
                     break;
             }
