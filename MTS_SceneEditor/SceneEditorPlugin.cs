@@ -69,6 +69,13 @@ namespace MTS_SceneEditor
         // Выделенный родной объект сцены (например, здание или опора _OldCity) — для инспектора «NativeObject»
         private Transform _selectedNative;
 
+        // Буфер обмена редактора (Ctrl+C — копировать, Ctrl+V — вставить, Ctrl+X — вырезать, Ctrl+D — дубль)
+        private string _clipKind = "";
+        private string _clipJson = "";
+        private string _clipLabel = "";
+        private int _pasteCount;
+        private readonly Dictionary<string, string> _clipIdRemap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
         // Текущая цепочка для строительства дорог/проводов/маршрутов
         private string _activeRoadId = "";
         private string _activeWireId = "";
@@ -374,11 +381,12 @@ namespace MTS_SceneEditor
         private void UpdateEditorHotkeys()
         {
             bool ctrl = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
+            bool typing = GUIUtility.keyboardControl != 0;
             if (ctrl && Input.GetKeyDown(KeyCode.S))
             {
                 SaveActiveScene();
             }
-            if (ctrl && Input.GetKeyDown(KeyCode.Z) && SceneStorage.CanUndo)
+            if (ctrl && !typing && Input.GetKeyDown(KeyCode.Z) && SceneStorage.CanUndo)
             {
                 SceneData prev = SceneStorage.PopUndo();
                 if (prev != null)
@@ -386,6 +394,14 @@ namespace MTS_SceneEditor
                     ApplyRestoredData(prev);
                     SetStatus("Отмена (Undo) выполнена.");
                 }
+            }
+            // Буфер обмена: C — копировать, V — вставить, X — вырезать, D — дублировать
+            if (ctrl && !typing && _host != null && _host.ActiveSceneData != null && _host.IsInCustomScene && _host.IsEditMode && !_host.IsBuilding)
+            {
+                if (Input.GetKeyDown(KeyCode.C)) CopySelectedToClipboard(_host.ActiveSceneData);
+                else if (Input.GetKeyDown(KeyCode.V)) PasteFromClipboard(_host.ActiveSceneData);
+                else if (Input.GetKeyDown(KeyCode.X)) CutSelectedToClipboard(_host.ActiveSceneData);
+                else if (Input.GetKeyDown(KeyCode.D)) DuplicateSelected(_host.ActiveSceneData);
             }
             if (Input.GetKeyDown(KeyCode.Delete) && GUIUtility.keyboardControl == 0)
             {
@@ -942,6 +958,8 @@ namespace MTS_SceneEditor
             cur.objects = restored.objects;
             cur.stops = restored.stops;
             cur.routes = restored.routes;
+            cur.hiddenObjects = restored.hiddenObjects ?? new List<string>();
+            _host.ApplyRestoredHiddenObjects();
             _host.RebuildGeometryOnly(true);
         }
 
@@ -953,6 +971,277 @@ namespace MTS_SceneEditor
                 RefreshSceneList();
                 SetStatus("Сохранено: " + SceneStorage.GetSceneJsonPath(_host.ActiveSceneData.name));
             }
+        }
+
+        // ─────────── Буфер обмена: Ctrl+C / Ctrl+V / Ctrl+X / Ctrl+D ───────────
+
+        // Сдвиг вставленной копии: 3 м вправо относительно камеры за каждую вставку,
+        // чтобы копия не легла ровно поверх оригинала и её сразу можно было тащить гизмо.
+        private static Vector3 ClipOffsetFor(int pasteIndex, float camYaw)
+        {
+            float rad = camYaw * Mathf.Deg2Rad;
+            Vector3 right = new Vector3(Mathf.Cos(rad), 0f, -Mathf.Sin(rad));
+            return right * (3f * Mathf.Max(1, pasteIndex));
+        }
+
+        private static Vec3 AddOffset(Vec3 v, Vector3 off)
+        {
+            return Vec3.FromUnity(new Vector3(v.x + off.x, v.y + off.y, v.z + off.z));
+        }
+
+        private static string CopyName(string src)
+        {
+            string baseName = string.IsNullOrEmpty(src) ? "Копия" : src;
+            return baseName + " (копия)";
+        }
+
+        private bool BuildClipboard(SceneData data, out string kind, out string json, out string label)
+        {
+            kind = ""; json = ""; label = "";
+            if (data == null || _selKind == EntityKind.None) return false;
+
+            if (_selKind == EntityKind.WirePath || _selKind == EntityKind.WireNode)
+            {
+                WirePathData wp = FindWirePath(data, _selOwnerId);
+                if (wp == null) return false;
+                kind = "wire"; json = JsonUtility.ToJson(wp); label = wp.name;
+                return true;
+            }
+            if (_selKind == EntityKind.RoadPath)
+            {
+                RoadPathData rp = FindRoadPath(data, _selOwnerId);
+                if (rp == null) return false;
+                kind = "road"; json = JsonUtility.ToJson(rp); label = rp.name;
+                return true;
+            }
+            if (_selKind == EntityKind.RoadSlab)
+            {
+                RoadSlabData rs = FindRoadSlab(data, _selOwnerId);
+                if (rs == null) return false;
+                kind = "slab"; json = JsonUtility.ToJson(rs); label = rs.name;
+                return true;
+            }
+            if (_selKind == EntityKind.SceneObject)
+            {
+                SceneObjectData ob = FindObject(data, _selOwnerId);
+                if (ob == null) return false;
+                kind = "object"; json = JsonUtility.ToJson(ob); label = ob.name;
+                return true;
+            }
+            if (_selKind == EntityKind.Stop)
+            {
+                StopData st = FindStop(data, _selOwnerId);
+                if (st == null) return false;
+                kind = "stop"; json = JsonUtility.ToJson(st); label = st.name;
+                return true;
+            }
+            if (_selKind == EntityKind.RouteWaypoint)
+            {
+                RouteData rd = FindRoute(data, _selOwnerId);
+                if (rd == null) return false;
+                kind = "route"; json = JsonUtility.ToJson(rd); label = rd.name;
+                return true;
+            }
+            if (_selKind == EntityKind.WireSwitch)
+            {
+                WireSwitchData sw = FindSwitch(data, _selOwnerId);
+                if (sw == null) return false;
+                kind = "switch"; json = JsonUtility.ToJson(sw); label = sw.name;
+                return true;
+            }
+            return false;
+        }
+
+        private void CopySelectedToClipboard(SceneData data)
+        {
+            string kind, json, label;
+            if (!BuildClipboard(data, out kind, out json, out label))
+            {
+                SetStatus("Нечего копировать: выберите провод КС, дорогу, плиту, объект, остановку, маршрут или стрелку.");
+                return;
+            }
+            _clipKind = kind;
+            _clipJson = json;
+            _clipLabel = label;
+            _pasteCount = 0;
+            _clipIdRemap.Clear();
+            SetStatus("Скопировано: " + label + "  |  Ctrl+V — вставить, Ctrl+X — вырезать, Ctrl+D — дубль");
+        }
+
+        private void PasteFromClipboard(SceneData data)
+        {
+            if (data == null) return;
+            if (string.IsNullOrEmpty(_clipKind) || string.IsNullOrEmpty(_clipJson))
+            {
+                SetStatus("Буфер обмена пуст: выберите объект и нажмите Ctrl+C.");
+                return;
+            }
+
+            SceneStorage.PushUndo(data);
+            _pasteCount++;
+            Vector3 off = ClipOffsetFor(_pasteCount, _camYaw);
+            string pastedKind = "";
+            string pastedId = "";
+            string pastedName = _clipLabel;
+            int pastedIndex = -1;
+
+            if (_clipKind == "wire")
+            {
+                WirePathData wp = JsonUtility.FromJson<WirePathData>(_clipJson);
+                if (wp == null) return;
+                string oldId = wp.id;
+                wp.id = SceneId.New("wire");
+                wp.name = CopyName(wp.name);
+                if (wp.nodes == null) wp.nodes = new List<Vec3>();
+                for (int i = 0; i < wp.nodes.Count; i++) wp.nodes[i] = AddOffset(wp.nodes[i], off);
+                data.wirePaths.Add(wp);
+                if (!string.IsNullOrEmpty(oldId)) _clipIdRemap[oldId] = wp.id;
+                pastedKind = "wire"; pastedId = wp.id; pastedIndex = data.wirePaths.Count - 1; pastedName = wp.name;
+            }
+            else if (_clipKind == "road")
+            {
+                RoadPathData rp = JsonUtility.FromJson<RoadPathData>(_clipJson);
+                if (rp == null) return;
+                rp.id = SceneId.New("road");
+                rp.name = CopyName(rp.name);
+                if (rp.points == null) rp.points = new List<Vec3>();
+                for (int i = 0; i < rp.points.Count; i++) rp.points[i] = AddOffset(rp.points[i], off);
+                data.roadPaths.Add(rp);
+                pastedKind = "road"; pastedId = rp.id; pastedIndex = data.roadPaths.Count - 1; pastedName = rp.name;
+            }
+            else if (_clipKind == "slab")
+            {
+                RoadSlabData rs = JsonUtility.FromJson<RoadSlabData>(_clipJson);
+                if (rs == null) return;
+                rs.id = SceneId.New("slab");
+                rs.name = CopyName(rs.name);
+                rs.position = AddOffset(rs.position, off);
+                data.roadSlabs.Add(rs);
+                pastedKind = "slab"; pastedId = rs.id; pastedIndex = data.roadSlabs.Count - 1; pastedName = rs.name;
+            }
+            else if (_clipKind == "object")
+            {
+                SceneObjectData ob = JsonUtility.FromJson<SceneObjectData>(_clipJson);
+                if (ob == null) return;
+                ob.id = SceneId.New("obj");
+                ob.name = CopyName(ob.name);
+                ob.position = AddOffset(ob.position, off);
+                data.objects.Add(ob);
+                pastedKind = "object"; pastedId = ob.id; pastedIndex = data.objects.Count - 1; pastedName = ob.name;
+            }
+            else if (_clipKind == "stop")
+            {
+                StopData st = JsonUtility.FromJson<StopData>(_clipJson);
+                if (st == null) return;
+                st.id = SceneId.New("stop");
+                st.name = CopyName(st.name);
+                st.position = AddOffset(st.position, off);
+                data.stops.Add(st);
+                pastedKind = "stop"; pastedId = st.id; pastedIndex = data.stops.Count - 1; pastedName = st.name;
+            }
+            else if (_clipKind == "route")
+            {
+                RouteData rd = JsonUtility.FromJson<RouteData>(_clipJson);
+                if (rd == null) return;
+                rd.id = SceneId.New("route");
+                rd.name = CopyName(rd.name);
+                if (rd.points == null) rd.points = new List<Vec3>();
+                for (int i = 0; i < rd.points.Count; i++) rd.points[i] = AddOffset(rd.points[i], off);
+                data.routes.Add(rd);
+                pastedKind = "route"; pastedId = rd.id; pastedIndex = data.routes.Count - 1; pastedName = rd.name;
+            }
+            else if (_clipKind == "switch")
+            {
+                WireSwitchData sw = JsonUtility.FromJson<WireSwitchData>(_clipJson);
+                if (sw == null) return;
+                sw.id = SceneId.New("sw");
+                sw.name = CopyName(sw.name);
+                sw.position = AddOffset(sw.position, off);
+                // Если линии, на которые ссылается стрелка, уже вставлялись в этой сессии —
+                // перенаправляем ссылки на их копии, иначе оставляем как есть.
+                string remapped;
+                if (!string.IsNullOrEmpty(sw.entryWirePathId) && _clipIdRemap.TryGetValue(sw.entryWirePathId, out remapped))
+                    sw.entryWirePathId = remapped;
+                if (!string.IsNullOrEmpty(sw.toLeftWirePathId) && _clipIdRemap.TryGetValue(sw.toLeftWirePathId, out remapped))
+                    sw.toLeftWirePathId = remapped;
+                if (!string.IsNullOrEmpty(sw.toRightWirePathId) && _clipIdRemap.TryGetValue(sw.toRightWirePathId, out remapped))
+                    sw.toRightWirePathId = remapped;
+                data.wireSwitches.Add(sw);
+                pastedKind = "switch"; pastedId = sw.id; pastedIndex = data.wireSwitches.Count - 1; pastedName = sw.name;
+            }
+
+            if (string.IsNullOrEmpty(pastedKind))
+            {
+                SetStatus("Не удалось вставить: буфер повреждён.");
+                return;
+            }
+
+            EntityKind selKind = EntityKind.None;
+            if (pastedKind == "wire") selKind = EntityKind.WirePath;
+            else if (pastedKind == "road") selKind = EntityKind.RoadPath;
+            else if (pastedKind == "slab") selKind = EntityKind.RoadSlab;
+            else if (pastedKind == "object") selKind = EntityKind.SceneObject;
+            else if (pastedKind == "stop") selKind = EntityKind.Stop;
+            else if (pastedKind == "route") selKind = EntityKind.RouteWaypoint;
+            else if (pastedKind == "switch") selKind = EntityKind.WireSwitch;
+
+            PushNavSnapshot();
+            SelectEntity(selKind, pastedId, pastedIndex);
+            _host.RebuildGeometryOnly(true);
+            SetStatus("Вставлено: " + pastedName + "  |  Ctrl+Z — отмена, 1/G — двигать гизмо");
+        }
+
+        private void CutSelectedToClipboard(SceneData data)
+        {
+            if (data == null || _selKind == EntityKind.None) return;
+            if (_selKind != EntityKind.WirePath && _selKind != EntityKind.WireNode && _selKind != EntityKind.RoadPath &&
+                _selKind != EntityKind.RoadSlab && _selKind != EntityKind.SceneObject && _selKind != EntityKind.Stop &&
+                _selKind != EntityKind.RouteWaypoint && _selKind != EntityKind.WireSwitch)
+            {
+                SetStatus("Вырезать можно провод КС, дорогу, плиту, объект, остановку, маршрут или стрелку.");
+                return;
+            }
+            CopySelectedToClipboard(data);
+            if (string.IsNullOrEmpty(_clipKind)) return;
+
+            if (_selKind == EntityKind.WireNode)
+            {
+                // Узел — часть линии, поэтому вырезаем всю линию целиком (в буфере — она же).
+                SceneStorage.PushUndo(data);
+                WirePathData wp = FindWirePath(data, _selOwnerId);
+                if (wp != null) data.wirePaths.Remove(wp);
+                SelectEntity(EntityKind.None, "", -1);
+                _host.RebuildGeometryOnly(true);
+            }
+            else
+            {
+                DeleteSelected();
+            }
+            SetStatus("Вырезано: " + _clipLabel + "  |  Ctrl+V — вставить");
+        }
+
+        private void DuplicateSelected(SceneData data)
+        {
+            if (data == null || _selKind == EntityKind.None) return;
+            string kind, json, label;
+            if (!BuildClipboard(data, out kind, out json, out label))
+            {
+                SetStatus("Нечего дублировать: выберите провод КС, дорогу, плиту, объект, остановку, маршрут или стрелку.");
+                return;
+            }
+            // Дублирование не затирает то, что лежит в буфере обмена
+            string keepKind = _clipKind, keepJson = _clipJson, keepLabel = _clipLabel;
+            int keepCount = _pasteCount;
+            _clipKind = kind;
+            _clipJson = json;
+            _clipLabel = label;
+            _pasteCount = 0;
+            PasteFromClipboard(data);
+            _clipKind = keepKind;
+            _clipJson = keepJson;
+            _clipLabel = keepLabel;
+            if (!string.IsNullOrEmpty(keepKind)) _pasteCount = keepCount;
+            else _pasteCount = 0;
         }
 
         private void DeleteSelected()
@@ -1422,6 +1711,7 @@ namespace MTS_SceneEditor
             }
             GUILayout.EndHorizontal();
             GUILayout.Label("Хоткеи: F10 меню | F11 редактор/игра | 1/G двигать | 2/R вращать | 3 размер", _subStyle);
+            GUILayout.Label("Буфер: Ctrl+C копировать | Ctrl+V вставить | Ctrl+X вырезать | Ctrl+D дубль | Ctrl+Z отмена | Ctrl+S сохранить", _subStyle);
         }
 
         private void DrawMainMenuLauncher()
@@ -1515,6 +1805,7 @@ namespace MTS_SceneEditor
             }
 
             GUILayout.Label("Камера: ПКМ + WASD/QE | Shift быстрее | Колесо — скорость (" + _camSpeed.ToString("0") + ")", _subStyle);
+            GUILayout.Label("Буфер обмена: Ctrl+C / Ctrl+V / Ctrl+X / Ctrl+D (дубль) | Ctrl+Z — отмена, Ctrl+S — сохранить", _subStyle);
             GUILayout.Space(4f);
             GUILayout.Label("Активный инструмент (ЛКМ по сцене):", _headerStyle);
 
@@ -2444,9 +2735,10 @@ namespace MTS_SceneEditor
                 if (GUILayout.Button("↻ Пересобрать КС", GUILayout.Height(24f)))
                 {
                     _host.ResetAndReimportOldCityWires();
-                    SetStatus("Перезагрузка _OldCity и чистая пересборка КС...");
+                    SetStatus("Перезагрузка _OldCity и чистая пересборка КС... (лог в BepInEx/LogOutput.log)");
                 }
                 GUILayout.EndHorizontal();
+                GUILayout.Label("КС-конвертер: v" + data.wireGenVersion + " (линий: " + data.wirePaths.Count + ")", _subStyle);
                 GUILayout.Space(6f);
             }
 

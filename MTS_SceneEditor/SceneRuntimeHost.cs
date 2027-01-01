@@ -221,6 +221,10 @@ namespace MTS_SceneEditor
         public void ResetAndReimportOldCityWires()
         {
             if (ActiveSceneData == null || ActiveSceneData.baseMap != "_OldCity") return;
+            if (!IsBuilding && IsInCustomScene)
+            {
+                try { _log("[OldCity] Источник проводов перед пересборкой:\r\n" + DumpOldCityWireSource()); } catch { }
+            }
             ActiveSceneData.wirePaths.Clear();
             ActiveSceneData.wireSwitches.Clear();
             ActiveSceneData.ground.enabled = false;
@@ -1832,20 +1836,43 @@ namespace MTS_SceneEditor
             // родные столбы держат нашу (геометрически совпадающую) КС, как в игре.
             CollectOldCityNativePoles();
 
-            GameObject[] oldL;
-            GameObject[] oldR;
-            try { oldL = GameObject.FindGameObjectsWithTag("WireL"); } catch { oldL = new GameObject[0]; }
-            try { oldR = GameObject.FindGameObjectsWithTag("WireR"); } catch { oldR = new GameObject[0]; }
+            GameObject[] oldLAll;
+            GameObject[] oldRAll;
+            try { oldLAll = GameObject.FindGameObjectsWithTag("WireL"); } catch { oldLAll = new GameObject[0]; }
+            try { oldRAll = GameObject.FindGameObjectsWithTag("WireR"); } catch { oldRAll = new GameObject[0]; }
 
-            _log(string.Format("[OldCity] Найдено старых проводов: WireL={0}, WireR={1}, родных опор: {2}",
-                oldL.Length, oldR.Length, _oldCityNativePoles.Count));
+            // В сценах игры под Game/Map лежит АКТИВНЫЙ набор проводов, а рядом (Game/_nsk08/...)
+            // — выключенные дубликаты с теми же тегами WireL/WireR. Если брать оба набора, каждый
+            // провод попадает в конвертацию ДВАЖДЫ — отсюда двойные и зигзагообразные линии.
+            GameObject[] oldL = FilterActiveWireObjects(oldLAll);
+            GameObject[] oldR = FilterActiveWireObjects(oldRAll);
+            if (oldL.Length == 0) oldL = oldLAll;
+            if (oldR.Length == 0) oldR = oldRAll;
+
+            _log(string.Format("[OldCity] Найдено старых проводов: WireL={0} (всего {1}), WireR={2} (всего {3}), родных опор: {4}",
+                oldL.Length, oldLAll.Length, oldR.Length, oldRAll.Length, _oldCityNativePoles.Count));
 
             // 1. Если пользователь ещё не сохранил свою КС — точно конвертируем пары WireL + WireR в наши WirePathData!
-            if (scene.wirePaths.Count == 0 && oldL.Length > 0)
+            // Если же в сцене лежит СТАРАЯ автоконвертация (wireGenVersion < 2 и все линии названы
+            // «КС Старый город ...»), пересобираем её — старый алгоритм давал разрывы и зигзаги.
+            bool staleAuto = scene.wireGenVersion < 2 && scene.wirePaths.Count > 0 && AllWiresAreOldCityAuto(scene);
+            if (staleAuto)
+            {
+                for (int w = scene.wirePaths.Count - 1; w >= 0; w--)
+                {
+                    WirePathData wp0 = scene.wirePaths[w];
+                    if (wp0 != null && !string.IsNullOrEmpty(wp0.name) && wp0.name.StartsWith("КС Старый город", StringComparison.Ordinal))
+                        scene.wirePaths.RemoveAt(w);
+                }
+                scene.wireSwitches.Clear();
+                _log("[OldCity] Устаревшая автоконвертация КС удалена, пересобираем (" + scene.wirePaths.Count + " прочих линий осталось)");
+            }
+            if ((scene.wirePaths.Count == 0 || staleAuto) && oldL.Length > 0)
             {
                 // Извлекаем отрезки правых проводов WireR, чтобы находить точную ось пары (без слепого сдвига)
                 var rMid = new List<Vector3>(oldR.Length);
                 var rDir = new List<Vector3>(oldR.Length);
+                var rBySuffix = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < oldR.Length; i++)
                 {
                     Vector3 ra, rb;
@@ -1854,11 +1881,18 @@ namespace MTS_SceneEditor
                     if (rd.sqrMagnitude < 0.04f) continue;
                     rMid.Add((ra + rb) * 0.5f);
                     rDir.Add(rd.normalized);
+                    string rk = oldR[i] != null ? WireIndexSuffix(oldR[i].name) : "";
+                    if (rk.Length > 0 && !rBySuffix.ContainsKey(rk)) rBySuffix[rk] = rMid.Count - 1;
                 }
 
                 var segA = new List<Vector3>(oldL.Length);
                 var segB = new List<Vector3>(oldL.Length);
                 var segDir = new List<Vector3>(oldL.Length);
+
+                // Порог «провод пришёл из родной модели»: у нативных проводов позиция объекта
+                // (Game/Map/L/Lxxx) совпадает с серединой провода, а у «Combined Mesh (root: scene)» —
+                // нет (общий батч-меш), поэтому у таких берём честные границы меша.
+                const float nativeCenterTol = 1.0f;
 
                 for (int i = 0; i < oldL.Length; i++)
                 {
@@ -1866,32 +1900,67 @@ namespace MTS_SceneEditor
                     if (go == null) continue;
                     Vector3 a, b;
                     if (!TryExtractWireSegmentEndpoints(go, out a, out b)) continue;
+
+                    // Защита от «мусорных» кусков объединённого меша с огромными границами:
+                    // такой кусок нельзя класть в цепочки — получались бы линии поперёк города.
+                    Vector3 mcenter = (a + b) * 0.5f;
+                    Vector3 mpivot = go.transform.position;
+                    bool fromNative = HorizontalDist(mpivot, mcenter) <= nativeCenterTol
+                        && Mathf.Abs(mpivot.y - mcenter.y) <= nativeCenterTol;
+                    float mlen = Vector3.Distance(a, b);
+                    if (!fromNative && mlen > 80f) continue;
+                    if (mlen < 0.3f || mlen > 400f) continue;
+
                     Vector3 d = b - a;
                     Vector3 dh = new Vector3(d.x, 0f, d.z);
-                    if (dh.sqrMagnitude < 0.25f) continue; // пропускаем микро-обломки < 0.5 м
+                    if (dh.sqrMagnitude < 0.09f) continue; // пропускаем микро-обломки < 0.3 м (куски дуг на развязках нужны!)
                     dh.Normalize();
 
-                    // Ищем парный реальный WireR рядом (0.15..0.95 м) и почти параллельный (|dot| > 0.85)
+                    // Ищем парный реальный WireR: сначала по номеру (L114 <-> R114), затем геометрически
                     Vector3 midL = (a + b) * 0.5f;
                     Vector3 offsetToCenter = Vector3.zero;
-                    float bestPairD = 0.95f;
-                    for (int r = 0; r < rMid.Count; r++)
+                    bool paired = false;
+                    string lSuffix = WireIndexSuffix(go.name);
+                    int pairIdx = -1;
+                    if (lSuffix.Length > 0)
                     {
-                        float dot = Mathf.Abs(Vector3.Dot(dh, rDir[r]));
-                        if (dot < 0.85f) continue;
-                        if (Mathf.Abs(midL.y - rMid[r].y) > 0.45f) continue;
-                        Vector3 diff = rMid[r] - midL; diff.y = 0f;
-                        // Берём только поперечную составляющую (расстояние между параллельными проводами)
-                        Vector3 lat = diff - dh * Vector3.Dot(diff, dh);
-                        float latDist = lat.magnitude;
-                        if (latDist >= 0.14f && latDist < bestPairD)
+                        if (rBySuffix.TryGetValue(lSuffix, out pairIdx))
                         {
-                            // Также убеждаемся, что середина WireR не в 10 м дальше по длине
-                            float along = Mathf.Abs(Vector3.Dot(diff, dh));
-                            if (along <= 12f)
+                            float pdot = Mathf.Abs(Vector3.Dot(dh, rDir[pairIdx]));
+                            if (pdot >= 0.8f && Mathf.Abs(midL.y - rMid[pairIdx].y) <= 0.6f)
                             {
-                                bestPairD = latDist;
-                                offsetToCenter = lat * 0.5f;
+                                Vector3 pdiff = rMid[pairIdx] - midL; pdiff.y = 0f;
+                                Vector3 plat = pdiff - dh * Vector3.Dot(pdiff, dh);
+                                if (plat.magnitude >= 0.14f && plat.magnitude <= 2.0f)
+                                {
+                                    offsetToCenter = plat * 0.5f;
+                                    paired = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!paired)
+                    {
+                        float bestPairD = 4.0f;
+                        for (int r = 0; r < rMid.Count; r++)
+                        {
+                            float dot = Mathf.Abs(Vector3.Dot(dh, rDir[r]));
+                            if (dot < 0.8f) continue;
+                            if (Mathf.Abs(midL.y - rMid[r].y) > 0.6f) continue;
+                            Vector3 diff = rMid[r] - midL; diff.y = 0f;
+                            // Берём только поперечную составляющую (расстояние между параллельными проводами)
+                            Vector3 lat = diff - dh * Vector3.Dot(diff, dh);
+                            float latDist = lat.magnitude;
+                            if (latDist >= 0.14f && latDist < bestPairD)
+                            {
+                                // Центр парного провода должен быть рядом и по длине (не «через полкарты»)
+                                float along = Mathf.Abs(Vector3.Dot(diff, dh));
+                                if (along <= 20f)
+                                {
+                                    bestPairD = latDist;
+                                    offsetToCenter = lat * 0.5f;
+                                    paired = true;
+                                }
                             }
                         }
                     }
@@ -1906,149 +1975,311 @@ namespace MTS_SceneEditor
                 // или на параллельный провод через улицу (в этом был главный бардак КС).
                 var usedSeg = new bool[segA.Count];
                 int builtChains = 0;
-                const float joinDistXZ = 1.3f;
-                const float joinDistY = 0.85f;
-                const float minCos = 0.7f;   // <= ~45° поворот между соседними сегментами
-                const float joinLat = 0.8f;  // максимальное поперечное отклонение стыка от продолжения линии, м
+                var chainOfSeg = new int[segA.Count];
+                for (int i = 0; i < chainOfSeg.Length; i++) chainOfSeg[i] = -1;
+                const float joinDistXZ = 1.6f;
+                const float joinDistY = 0.9f;
+                const float minCos = 0.88f;  // жёсткое продолжение: излом не более ~28° (дуги развязок из коротких кусков)
+                const float joinLat = 0.6f;  // поперечное отклонение стыка от продолжения линии, м
+                // Второй проход «доводки»: если конец линии остался висеть на расстоянии до 2.2 м
+                // от другого провода (типичный разрыв после сшивки), пришиваем его в той же зоне.
+                const float gapDistXZ = 2.2f;
+                const float gapDistY = 0.9f;
+                const float gapLat = 0.9f;
+                const float gapMinCos = 0.85f;
+                bool lastJoinFlip = false;
+                bool lastJoinInterior = false;
 
+                // ВАЖНО: в игре провода бывают стволами с развилкой посередине (к стрелке подходят
+                // ТРИ провода, и оба «продолжения» выходят из одной точки). Поэтому конец провода
+                // можно подключить не только к КОНЦУ, но и к СЕРЕДИНЕ провода (Т-стык/развилка) —
+                // иначе такие места оставались разорванными. Для этого — вершины всех проводов.
+                var segVerts = new List<List<Vector3>>(segA.Count);
+                for (int i = 0; i < segA.Count; i++)
+                {
+                    var vl = new List<Vector3>();
+                    vl.Add(segA[i]);
+                    vl.Add(segB[i]);
+                    Vector3 sv = segB[i] - segA[i];
+                    float sl = sv.magnitude;
+                    if (sl > 2.5f)
+                    {
+                        sv /= sl;
+                        for (float sd = 2f; sd < sl - 1.5f; sd += 2f)
+                        {
+                            vl.Add(segA[i] + sv * sd);
+                        }
+                    }
+                    segVerts.Add(vl);
+                }
+
+                // Поиск продолжения линии: концы проводов (обычные стыки) и их середины
+                // (развилки/Т-стыки) с допустимым углом. Возвращает индекс провода или -1.
+                System.Func<Vector3, Vector3, List<int>, int, float, float, float, float, bool, int> findNext =
+                    (fromPt, dir, banned, bannedIdx, maxLat, maxD, maxDY, minDot, allowUsedInterior) =>
+                    {
+                        float best = float.MaxValue;
+                        int bestJ = -1;
+                        bool bestFlip = false;
+                        bool bestInterior = false;
+                        for (int j = 0; j < segA.Count; j++)
+                        {
+                            if (banned != null && banned.Contains(j)) continue;
+                            if (usedSeg[j] && !allowUsedInterior) continue; // концы занятых проводов не берём
+                            // 1) концы провода — обычные стыки (только для свободных проводов)
+                            if (!usedSeg[j])
+                            {
+                            float dA = HorizontalDist(fromPt, segA[j]);
+                            float aheadA = (segA[j].x - fromPt.x) * dir.x + (segA[j].z - fromPt.z) * dir.z;
+                            if (dA <= maxD && aheadA >= -0.25f && Mathf.Abs(fromPt.y - segA[j].y) <= maxDY)
+                            {
+                                float lat = Mathf.Abs((segA[j].x - fromPt.x) * dir.z - (segA[j].z - fromPt.z) * dir.x);
+                                float dot = Vector3.Dot(dir, segDir[j]);
+                                if (dot >= minDot && lat <= maxLat)
+                                {
+                                    float sc = dA + (1f - dot) * 2.5f;
+                                    if (sc < best) { best = sc; bestJ = j; bestFlip = false; bestInterior = false; }
+                                }
+                            }
+                            dA = HorizontalDist(fromPt, segB[j]);
+                            float aheadB = (segB[j].x - fromPt.x) * dir.x + (segB[j].z - fromPt.z) * dir.z;
+                            if (dA <= maxD && aheadB >= -0.25f && Mathf.Abs(fromPt.y - segB[j].y) <= maxDY)
+                            {
+                                float lat = Mathf.Abs((segB[j].x - fromPt.x) * dir.z - (segB[j].z - fromPt.z) * dir.x);
+                                float dot = Vector3.Dot(dir, -segDir[j]);
+                                if (dot >= minDot && lat <= maxLat)
+                                {
+                                    float sc = dA + (1f - dot) * 2.5f;
+                                    if (sc < best) { best = sc; bestJ = j; bestFlip = true; bestInterior = false; }
+                                }
+                            }
+                            } // !usedSeg[j]
+                            // 2) середина провода — Т-стык / развилка (примыкание ветки в середину ствола)
+                            if (j != bannedIdx)
+                            {
+                                List<Vector3> vl = segVerts[j];
+                                for (int v = 2; v < vl.Count; v++)
+                                {
+                                    Vector3 q = vl[v];
+                                    float dq = HorizontalDist(fromPt, q);
+                                    if (dq > maxD * 1.2f || Mathf.Abs(fromPt.y - segA[j].y) > maxDY) continue;
+                                    float aheadQ = (q.x - fromPt.x) * dir.x + (q.z - fromPt.z) * dir.z;
+                                    if (aheadQ < 0.15f) continue;
+                                    float latq = Mathf.Abs((q.x - fromPt.x) * dir.z - (q.z - fromPt.z) * dir.x);
+                                    float dotq = Mathf.Abs(Vector3.Dot(dir, segDir[j]));
+                                    if (dotq >= minDot && latq <= maxLat)
+                                    {
+                                        float sc = dq + (1f - dotq) * 2.5f + 0.6f; // предпочитаем точный стык
+                                        if (sc < best) { best = sc; bestJ = j; bestFlip = (dir.x * segDir[j].x + dir.z * segDir[j].z) < 0f; bestInterior = true; }
+                                    }
+                                }
+                            }
+                        }
+                        if (bestJ < 0) return -1;
+                        lastJoinFlip = bestFlip;
+                        lastJoinInterior = bestInterior;
+                        return bestJ;
+                    };
+
+                // Точка на проводе j, которая ближе всего к точке from (для Т-стыка).
+                System.Func<int, Vector3, Vector3> nearestOnSeg = (j, fromPt) =>
+                    {
+                        Vector3 a = segA[j];
+                        Vector3 b = segB[j];
+                        Vector3 ab = b - a;
+                        float l2 = ab.x * ab.x + ab.z * ab.z;
+                        float t = l2 < 1e-6f ? 0f : Mathf.Clamp01(((fromPt.x - a.x) * ab.x + (fromPt.z - a.z) * ab.z) / l2);
+                        return new Vector3(a.x + ab.x * t, Mathf.Lerp(a.y, b.y, t), a.z + ab.z * t);
+                    };
+
+                var builtNodes = new List<List<Vec3>>();
                 for (int i = 0; i < segA.Count; i++)
                 {
                     if (usedSeg[i]) continue;
-                    usedSeg[i] = true;
-                    var chain = new List<Vector3> { segA[i], segB[i] };
 
-                    // Растим вперёд
+                    // Собираем «ствол» — максимальную прямую цепочку проводов, в которую входит i.
+                    // Если i уже часть другого ствола (например, развилка), не плодим дубль линии.
+                    if (chainOfSeg[i] >= 0) continue;
+                    usedSeg[i] = true;
+                    chainOfSeg[i] = builtChains;
+                    var chain = new List<Vector3> { segA[i], segB[i] };
+                    var chainSegs = new List<int> { i };
+
+                    // Растим вперёд (выход из провода i — его конец B).
                     bool grew = true;
-                    while (grew)
+                    int guardStep = 0;
+                    while (grew && guardStep++ < 4000)
                     {
                         grew = false;
+                        int curSeg = chainSegs[chainSegs.Count - 1];
                         Vector3 tip = chain[chain.Count - 1];
                         Vector3 prev = chain[chain.Count - 2];
                         Vector3 curD = tip - prev; curD.y = 0f;
                         if (curD.sqrMagnitude < 1e-4f) break;
                         curD.Normalize();
 
-                        int bestIdx = -1;
-                        bool flip = false;
-                        float bestScore = float.MaxValue;
-                        for (int j = 0; j < segA.Count; j++)
-                        {
-                            if (usedSeg[j]) continue;
+                        int j = findNext(tip, curD, chainSegs, curSeg, joinLat, joinDistXZ, joinDistY, minCos, true);
+                        if (j < 0) break;
 
-                            float dA = HorizontalDist(tip, segA[j]);
-                            if (dA <= joinDistXZ && Mathf.Abs(tip.y - segA[j].y) <= joinDistY)
-                            {
-                                float latA = Mathf.Abs((segA[j].x - tip.x) * curD.z - (segA[j].z - tip.z) * curD.x);
-                                float dot = Vector3.Dot(curD, segDir[j]);
-                                if (dot >= minCos && latA <= joinLat)
-                                {
-                                    float sc = dA + (1f - dot) * 2.5f;
-                                    if (sc < bestScore) { bestScore = sc; bestIdx = j; flip = false; }
-                                }
-                            }
-                            float dB = HorizontalDist(tip, segB[j]);
-                            if (dB <= joinDistXZ && Mathf.Abs(tip.y - segB[j].y) <= joinDistY)
-                            {
-                                float latB = Mathf.Abs((segB[j].x - tip.x) * curD.z - (segB[j].z - tip.z) * curD.x);
-                                float dot = Vector3.Dot(curD, -segDir[j]);
-                                if (dot >= minCos && latB <= joinLat)
-                                {
-                                    float sc = dB + (1f - dot) * 2.5f;
-                                    if (sc < bestScore) { bestScore = sc; bestIdx = j; flip = true; }
-                                }
-                            }
-                        }
-                        if (bestIdx >= 0)
+                        Vector3 attachPt;
+                        Vector3 farPt;
+                        if (lastJoinInterior)
                         {
-                            usedSeg[bestIdx] = true;
-                            Vector3 nextPt = flip ? segA[bestIdx] : segB[bestIdx];
-                            if (Vector3.Distance(tip, nextPt) >= 0.8f) chain.Add(nextPt);
-                            grew = true;
+                            // Т-стык: доводим конец ветки до СЕРЕДИНЫ соседнего провода и стоп.
+                            Vector3 q = nearestOnSeg(j, tip);
+                            if (Vector3.Distance(tip, q) >= 0.35f) chain.Add(q);
+                            else chain[chain.Count - 1] = q;
+                            break;
                         }
+                        if (lastJoinFlip) { attachPt = segA[j]; farPt = segB[j]; }
+                        else { attachPt = segB[j]; farPt = segA[j]; }
+                        if (Vector3.Distance(tip, attachPt) >= 0.35f) chain.Add(attachPt);
+                        else chain[chain.Count - 1] = attachPt;
+                        chain.Add(farPt);
+
+                        usedSeg[j] = true;
+                        chainOfSeg[j] = builtChains;
+                        chainSegs.Add(j);
+                        grew = true;
                     }
 
-                    // Растим назад
+                    // Растим назад (выход из провода i — его начало A).
                     grew = true;
-                    while (grew)
+                    guardStep = 0;
+                    while (grew && guardStep++ < 4000)
                     {
                         grew = false;
+                        int curSeg = chainSegs[0];
                         Vector3 head = chain[0];
                         Vector3 next = chain[1];
                         Vector3 curD = head - next; curD.y = 0f;
                         if (curD.sqrMagnitude < 1e-4f) break;
                         curD.Normalize();
 
-                        int bestIdx = -1;
-                        bool flip = false;
-                        float bestScore = float.MaxValue;
-                        for (int j = 0; j < segA.Count; j++)
-                        {
-                            if (usedSeg[j]) continue;
+                        int j = findNext(head, curD, chainSegs, curSeg, joinLat, joinDistXZ, joinDistY, minCos, true);
+                        if (j < 0) break;
 
-                            float dB = HorizontalDist(head, segB[j]);
-                            if (dB <= joinDistXZ && Mathf.Abs(head.y - segB[j].y) <= joinDistY)
-                            {
-                                float latB = Mathf.Abs((segB[j].x - head.x) * curD.z - (segB[j].z - head.z) * curD.x);
-                                float dot = Vector3.Dot(curD, -segDir[j]);
-                                if (dot >= minCos && latB <= joinLat)
-                                {
-                                    float sc = dB + (1f - dot) * 2.5f;
-                                    if (sc < bestScore) { bestScore = sc; bestIdx = j; flip = false; }
-                                }
-                            }
-                            float dA = HorizontalDist(head, segA[j]);
-                            if (dA <= joinDistXZ && Mathf.Abs(head.y - segA[j].y) <= joinDistY)
-                            {
-                                float latA = Mathf.Abs((segA[j].x - head.x) * curD.z - (segA[j].z - head.z) * curD.x);
-                                float dot = Vector3.Dot(curD, segDir[j]);
-                                if (dot >= minCos && latA <= joinLat)
-                                {
-                                    float sc = dA + (1f - dot) * 2.5f;
-                                    if (sc < bestScore) { bestScore = sc; bestIdx = j; flip = true; }
-                                }
-                            }
-                        }
-                        if (bestIdx >= 0)
+                        Vector3 attachPt;
+                        Vector3 farPt;
+                        if (lastJoinInterior)
                         {
-                            usedSeg[bestIdx] = true;
-                            Vector3 prevPt = flip ? segB[bestIdx] : segA[bestIdx];
-                            if (Vector3.Distance(head, prevPt) >= 0.8f) chain.Insert(0, prevPt);
-                            grew = true;
+                            Vector3 q = nearestOnSeg(j, head);
+                            if (Vector3.Distance(head, q) >= 0.35f) chain.Insert(0, q);
+                            else chain[0] = q;
+                            break;
                         }
+                        if (lastJoinFlip) { attachPt = segB[j]; farPt = segA[j]; }
+                        else { attachPt = segA[j]; farPt = segB[j]; }
+                        if (Vector3.Distance(head, attachPt) >= 0.35f) chain.Insert(0, attachPt);
+                        else chain[0] = attachPt;
+                        chain.Insert(0, farPt);
+
+                        usedSeg[j] = true;
+                        chainOfSeg[j] = builtChains;
+                        chainSegs.Insert(0, j);
+                        grew = true;
                     }
 
                     if (chain.Count < 2) continue;
+                    float chainLen = 0f;
+                    for (int ck = 1; ck < chain.Count; ck++) chainLen += Vector3.Distance(chain[ck - 1], chain[ck]);
+                    if (chainLen < 2.0f) continue;
 
-                    // Прореживаем почти коллинеарные дубликаты ближе 0.8 м и определяем среднюю высоту земли
-                    float avgGround = 0f;
-                    int groundHits = 0;
+                    // Прореживаем почти коллинеарные дубликаты ближе 0.8 м
                     var nodes = new List<Vec3>(chain.Count);
                     for (int k = 0; k < chain.Count; k++)
                     {
                         Vector3 pt = chain[k];
-                        if (nodes.Count > 0 && Vector3.Distance(nodes[nodes.Count - 1].ToUnity(), pt) < 0.8f) continue;
+                        if (nodes.Count > 0 && Vector3.Distance(nodes[nodes.Count - 1].ToUnity(), pt) < 0.4f) continue;
                         nodes.Add(Vec3.FromUnity(pt));
-                        if (k % 3 == 0)
-                        {
-                            RaycastHit hit;
-                            if (Physics.Raycast(new Vector3(pt.x, pt.y - 0.5f, pt.z), Vector3.down, out hit, 16f))
-                            {
-                                avgGround += hit.point.y;
-                                groundHits++;
-                            }
-                        }
                     }
                     if (nodes.Count < 2) continue;
+                    // Замкнутая петля: конец линии снова подходит к её началу
+                    if (nodes.Count >= 4 && HorizontalDist(nodes[0].ToUnity(), nodes[nodes.Count - 1].ToUnity()) < 1.6f)
+                        nodes.RemoveAt(nodes.Count - 1);
+                    builtNodes.Add(nodes);
+                }
 
-                    bool closed = nodes.Count >= 4 && HorizontalDist(nodes[0].ToUnity(), nodes[nodes.Count - 1].ToUnity()) < 3.0f;
-                    float gY = groundHits > 0 ? (avgGround / groundHits) : (nodes[0].y - 3.44f);
+                // ── Доводка разрывов: если конец готовой линии висит в ≤2.2 м от другого провода
+                //    (и направление почти совпадает — это продолжение), дотягиваем его до провода.
+                for (int wa = 0; wa < builtNodes.Count; wa++)
+                {
+                    List<Vec3> ca = builtNodes[wa];
+                    if (ca == null || ca.Count < 2) continue;
+                    for (int end = 0; end < 2; end++)
+                    {
+                        Vec3 ev = end == 0 ? ca[0] : ca[ca.Count - 1];
+                        Vec3 nb = end == 0 ? ca[1] : ca[ca.Count - 2];
+                        Vector3 ep = ev.ToUnity();
+                        Vector3 dir = ep - nb.ToUnity(); dir.y = 0f;
+                        if (dir.sqrMagnitude < 1e-4f) continue;
+                        dir.Normalize();
+                        float bestD = gapDistXZ;
+                        Vector3 bestQ = ep;
+                        bool found = false;
+                        for (int wb = 0; wb < builtNodes.Count; wb++)
+                        {
+                            if (wa == wb) continue;
+                            List<Vec3> cb = builtNodes[wb];
+                            if (cb == null || cb.Count < 2) continue;
+                            for (int k = 0; k + 1 < cb.Count; k++)
+                            {
+                                Vector3 p1 = cb[k].ToUnity();
+                                Vector3 p2 = cb[k + 1].ToUnity();
+                                float ex = p2.x - p1.x, ez = p2.z - p1.z;
+                                float l2 = ex * ex + ez * ez;
+                                if (l2 < 0.04f) continue;
+                                float t = Mathf.Clamp01(((ep.x - p1.x) * ex + (ep.z - p1.z) * ez) / l2);
+                                Vector3 q = new Vector3(p1.x + ex * t, ep.y, p1.z + ez * t);
+                                if (Mathf.Abs(q.y - p1.y) > gapDistY) continue;
+                                float dq = HorizontalDist(ep, q);
+                                if (dq >= bestD || dq < 0.05f) continue;
+                                // продолжение: направление отрезка совпадает с направлением линии
+                                float segL = Mathf.Sqrt(l2);
+                                float sdot = Mathf.Abs((ex * dir.x + ez * dir.z) / segL);
+                                float latq = Mathf.Abs((q.x - ep.x) * dir.z - (q.z - ep.z) * dir.x);
+                                if (sdot >= gapMinCos && latq <= gapLat)
+                                {
+                                    bestD = dq;
+                                    bestQ = q;
+                                    found = true;
+                                }
+                            }
+                        }
+                        if (found)
+                        {
+                            if (end == 0) ca.Insert(0, Vec3.FromUnity(bestQ));
+                            else ca.Add(Vec3.FromUnity(bestQ));
+                        }
+                    }
+                }
+
+                // Дальше уже создаём WirePathData из доведённых линий.
+                for (int ci = 0; ci < builtNodes.Count; ci++)
+                {
+                    List<Vec3> fnodes = builtNodes[ci];
+                    if (fnodes == null || fnodes.Count < 2) continue;
+                    bool fclosed = fnodes.Count >= 4 && HorizontalDist(fnodes[0].ToUnity(), fnodes[fnodes.Count - 1].ToUnity()) < 1.2f;
+                    float avgGround2 = 0f;
+                    int gh2 = 0;
+                    for (int k = 0; k < fnodes.Count; k += 3)
+                    {
+                        RaycastHit hit;
+                        Vector3 pn = fnodes[k].ToUnity();
+                        if (Physics.Raycast(new Vector3(pn.x, pn.y - 0.5f, pn.z), Vector3.down, out hit, 16f))
+                        {
+                            avgGround2 += hit.point.y;
+                            gh2++;
+                        }
+                    }
+                    float fgY = gh2 > 0 ? (avgGround2 / gh2) : (fnodes[0].y - 3.44f);
                     builtChains++;
                     scene.wirePaths.Add(new WirePathData
                     {
                         id = SceneId.New("wire"),
                         name = "КС Старый город " + builtChains,
-                        nodes = nodes,
-                        closedLoop = closed,
+                        nodes = fnodes,
+                        closedLoop = fclosed,
                         wireSpacing = 0.34f,
                         wireThickness = 0.022f,
                         segmentOverlap = 0.03f,
@@ -2056,25 +2287,32 @@ namespace MTS_SceneEditor
                         poleSpacing = 32f,
                         poleOffset = 4.60f,
                         poleSide = 1,
-                        poleGroundY = gY,
+                        poleGroundY = fgY,
                         shareNearbyPoles = true,
                         sharePoleRadius = 6f
                     });
                 }
 
-                _log("[OldCity] Сконвертировано чистых линий КС (WireL+WireR): " + builtChains);
+                scene.wireGenVersion = 2;
+                _log("[OldCity] Сконвертировано чистых линий КС (WireL+WireR): " + builtChains
+                    + " (проводов в работе: " + segA.Count + " из " + oldL.Length + " активных WireL)");
                 try { SceneStorage.Save(scene); } catch { }
             }
-
-            // 2. Отключаем ВСЕ старые WireL/WireR, чтобы штанги работали строго по НАШЕЙ контактной сети
-            int disabledWires = 0;
-            for (int i = 0; i < oldL.Length; i++)
+            else if (scene.wireGenVersion < 2)
             {
-                if (oldL[i] != null) { oldL[i].SetActive(false); disabledWires++; }
+                scene.wireGenVersion = 2;
             }
-            for (int i = 0; i < oldR.Length; i++)
+
+            // 2. Отключаем ВСЕ старые WireL/WireR (и активный набор, и выключенные дубли _nsk08),
+            //    чтобы штанги работали строго по НАШЕЙ контактной сети.
+            int disabledWires = 0;
+            for (int i = 0; i < oldLAll.Length; i++)
             {
-                if (oldR[i] != null) { oldR[i].SetActive(false); disabledWires++; }
+                if (oldLAll[i] != null && oldLAll[i].activeSelf) { oldLAll[i].SetActive(false); disabledWires++; }
+            }
+            for (int i = 0; i < oldRAll.Length; i++)
+            {
+                if (oldRAll[i] != null && oldRAll[i].activeSelf) { oldRAll[i].SetActive(false); disabledWires++; }
             }
 
             // 3. Отключаем старые игровые стрелки Strelka и старые контейнеры проводов/столбов
@@ -2419,6 +2657,33 @@ namespace MTS_SceneEditor
             return shown;
         }
 
+        // После Ctrl+Z (Undo): вернуть на место всё скрытое и применить восстановленный список.
+        public void ApplyRestoredHiddenObjects()
+        {
+            if (ActiveSceneData == null) return;
+            List<string> target = ActiveSceneData.hiddenObjects != null
+                ? new List<string>(ActiveSceneData.hiddenObjects) : new List<string>();
+            try
+            {
+                Scene sc = SceneManager.GetActiveScene();
+                GameObject[] roots = sc.GetRootGameObjects();
+                for (int i = 0; i < roots.Length; i++)
+                {
+                    if (roots[i] != null) ShowAllHiddenRecursive(roots[i].transform);
+                }
+            }
+            catch (Exception ex) { _log("[Native] ApplyRestoredHiddenObjects: " + ex.Message); }
+            ActiveSceneData.hiddenObjects = target;
+            ApplyHiddenNativeObjects();
+        }
+
+        private static void ShowAllHiddenRecursive(Transform node)
+        {
+            if (node == null) return;
+            if (!node.gameObject.activeSelf) node.gameObject.SetActive(true);
+            for (int i = 0; i < node.childCount; i++) ShowAllHiddenRecursive(node.GetChild(i));
+        }
+
         private void ApplyHiddenNativeObjects()
         {
             if (ActiveSceneData == null) return;
@@ -2437,38 +2702,187 @@ namespace MTS_SceneEditor
             if (applied > 0) _log("[Native] Восстановлено скрытий при загрузке: " + applied);
         }
 
+        // Оставляем только РАБОТАЮЩИЙ набор проводов (активные объекты): в сценах игры
+        // рядом с Game/Map лежат выключенные дубликаты (Game/_nsk08/...) с теми же тегами.
+        private static bool AllWiresAreOldCityAuto(SceneData scene)
+        {
+            if (scene == null || scene.wirePaths == null || scene.wirePaths.Count == 0) return false;
+            for (int i = 0; i < scene.wirePaths.Count; i++)
+            {
+                WirePathData wp = scene.wirePaths[i];
+                if (wp == null || string.IsNullOrEmpty(wp.name) || !wp.name.StartsWith("КС Старый город", StringComparison.Ordinal))
+                    return false;
+            }
+            return true;
+        }
+
+        private GameObject[] FilterActiveWireObjects(GameObject[] all)
+        {
+            if (all == null) return new GameObject[0];
+            var res = new List<GameObject>(all.Length);
+            int inactive = 0;
+            for (int i = 0; i < all.Length; i++)
+            {
+                if (all[i] == null) continue;
+                if (all[i].activeInHierarchy) res.Add(all[i]);
+                else inactive++;
+            }
+            _log(string.Format("[OldCity] Провода: активных={0}, выключенных(дубли _nsk08)={1}, всего={2}",
+                res.Count, inactive, all.Length));
+            return res.ToArray();
+        }
+
+        // Номер провода из имени: L114 -> "114", R113 -> "113", прочее -> "".
+        private static string WireIndexSuffix(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return "";
+            int i = name.Length - 1;
+            while (i >= 0 && name[i] >= '0' && name[i] <= '9') i--;
+            if (i == name.Length - 1) return "";
+            return name.Substring(i + 1);
+        }
+
+        // Диагностика (F10 -> Мир/ТС -> Пересобрать КС): что попадёт в конвертацию КС.
+        // Пишет в лог позицию, размер, признак «свой меш или Combined», длину и пару L/R.
+        public string DumpOldCityWireSource()
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                GameObject[] allL;
+                GameObject[] allR;
+                try { allL = GameObject.FindGameObjectsWithTag("WireL"); } catch { allL = new GameObject[0]; }
+                try { allR = GameObject.FindGameObjectsWithTag("WireR"); } catch { allR = new GameObject[0]; }
+                sb.AppendLine("WireL всего=" + allL.Length + ", WireR всего=" + allR.Length);
+                int shown = 0;
+                for (int i = 0; i < allL.Length && shown < 40; i++)
+                {
+                    GameObject go = allL[i];
+                    if (go == null) continue;
+                    MeshFilter mf = go.GetComponent<MeshFilter>();
+                    MeshRenderer mr = go.GetComponent<MeshRenderer>();
+                    string meshName = (mf != null && mf.sharedMesh != null) ? mf.sharedMesh.name : "null";
+                    string ownBounds = (mf != null && mf.sharedMesh != null)
+                        ? mf.sharedMesh.bounds.size.ToString("0.###") : "-";
+                    string combBounds = mr != null ? mr.bounds.size.ToString("0.##") : "-";
+                    string combName = (mr != null && mr.sharedMaterial != null)
+                        ? ((mr.sharedMaterial.name ?? "").Length > 24 ? mr.sharedMaterial.name.Substring(0, 24) : mr.sharedMaterial.name) : "-";
+                    Vector3 a, b;
+                    bool ok = TryExtractWireSegmentEndpoints(go, out a, out b);
+                    Transform twin = FindWireTwin(go);
+                    string ep = ok
+                        ? ("(" + a.x.ToString("0.0") + "," + a.z.ToString("0.0") + ")->(" + b.x.ToString("0.0") + "," + b.z.ToString("0.0") + ") len=" + Vector3.Distance(a, b).ToString("0.0"))
+                        : "FAIL";
+                    sb.AppendLine(string.Format(
+                        "{0} active={1} pos={2} lscale={3} mesh='{4}' ownBounds={5} mrBounds={6} mat='{7}' twin={8} {9}",
+                        go.name, go.activeInHierarchy, go.transform.position.ToString("0.##"),
+                        go.transform.lossyScale.ToString("0.###"), meshName, ownBounds, combBounds, combName,
+                        twin != null ? twin.name : "нет", ep));
+                    shown++;
+                }
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("Ошибка DumpOldCityWireSource: " + ex.Message);
+            }
+            return sb.ToString();
+        }
+
+        // Двойник родного провода: в сценах игры рядом с рабочим Game/Map/L/L114 лежит
+        // выключенный Game/_nsk08/L/L114 с ЧИСТЫМ мешем провода (24 вершины, длина по Y).
+        // У рабочего объекта MeshFilter смотрит на общий батч-меш «Combined Mesh (root: scene)»
+        // размером во всю карту — по нему длину провода определить нельзя.
+        private static Transform FindWireTwin(GameObject go)
+        {
+            if (go == null || string.IsNullOrEmpty(go.name)) return null;
+            try
+            {
+                Scene sc = SceneManager.GetActiveScene();
+                GameObject[] roots = sc.GetRootGameObjects();
+                for (int r = 0; r < roots.Length; r++)
+                {
+                    if (roots[r] == null) continue;
+                    if (string.Equals(roots[r].name, "Game", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Transform nsk = roots[r].transform.Find("_nsk08");
+                        if (nsk == null) continue;
+                        Transform dir = nsk.Find(go.tag == "WireR" ? "R" : "L");
+                        if (dir == null) continue;
+                        Transform t = dir.Find(go.name);
+                        if (t != null && t != go.transform) return t;
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        // Концы родного провода.
+        // В _NSK 0.8 провода устроены так: на Game/Map/L/L114 висит MeshFilter с длинным мешем
+        // (bounds ~0.019 x 22.6 x 0.019 — провод вытянут по ЛОКАЛЬНОЙ ОСИ Y!), а MeshRenderer
+        // смотрит на ОБЩИЙ батч-меш «Combined Mesh (root: scene)» размером во всю карту.
+        // Раньше приоритет отдавался bounds рендерера — и каждый провод получал размеры всей
+        // карты, отсюда линии поперёк города и разрывы. Теперь берём границы СВОЕГО меша
+        // (или его двойника _nsk08, если у рабочего объекта общий батч).
         private static bool TryExtractWireSegmentEndpoints(GameObject go, out Vector3 a, out Vector3 b)
         {
             a = Vector3.zero; b = Vector3.zero;
             if (go == null) return false;
-            Transform t = go.transform;
-            Vector3 sz = Vector3.zero;
+
+            Transform src = go.transform;
             MeshFilter mf = go.GetComponent<MeshFilter>();
+            bool combined = true;
+            Vector3 ownLocal = Vector3.zero;
             if (mf != null && mf.sharedMesh != null)
             {
-                Vector3 ms = mf.sharedMesh.bounds.size;
-                Vector3 ls = t.lossyScale;
-                sz = new Vector3(Mathf.Abs(ms.x * ls.x), Mathf.Abs(ms.y * ls.y), Mathf.Abs(ms.z * ls.z));
+                string mn = mf.sharedMesh.name ?? "";
+                ownLocal = mf.sharedMesh.bounds.size;
+                bool looksCombined = mn.IndexOf("Combined", StringComparison.OrdinalIgnoreCase) >= 0
+                    || mn.IndexOf("root: scene", StringComparison.OrdinalIgnoreCase) >= 0
+                    || Mathf.Max(ownLocal.x, Mathf.Max(ownLocal.y, ownLocal.z)) > 150f;
+                combined = looksCombined;
             }
-            else
+            if (combined)
             {
-                Vector3 ls = t.lossyScale;
-                sz = new Vector3(Mathf.Abs(ls.x), Mathf.Abs(ls.y), Mathf.Abs(ls.z));
+                Transform twin = FindWireTwin(go);
+                if (twin != null)
+                {
+                    MeshFilter tmf = twin.GetComponent<MeshFilter>();
+                    if (tmf != null && tmf.sharedMesh != null)
+                    {
+                        src = twin;
+                        ownLocal = tmf.sharedMesh.bounds.size;
+                        combined = false;
+                    }
+                }
             }
+
+            Vector3 scale = src.lossyScale;
+            float ax = Mathf.Abs(scale.x), ay = Mathf.Abs(scale.y), az = Mathf.Abs(scale.z);
+            Vector3 sz = new Vector3(Mathf.Abs(ownLocal.x) * ax, Mathf.Abs(ownLocal.y) * ay, Mathf.Abs(ownLocal.z) * az);
 
             Vector3 dir;
             float halfLen;
-            if (sz.z >= sz.x && sz.z >= sz.y) { dir = t.forward; halfLen = sz.z * 0.5f; }
-            else if (sz.x >= sz.y) { dir = t.right; halfLen = sz.x * 0.5f; }
-            else { dir = t.up; halfLen = sz.y * 0.5f; }
+            if (!combined && Mathf.Max(sz.x, Mathf.Max(sz.y, sz.z)) > 0.2f)
+            {
+                // Меш провода: длина — по самой длинной локальной оси (у MTS это Y).
+                if (sz.y >= sz.x && sz.y >= sz.z) { dir = src.up; halfLen = sz.y * 0.5f; }
+                else if (sz.x >= sz.z) { dir = src.right; halfLen = sz.x * 0.5f; }
+                else { dir = src.forward; halfLen = sz.z * 0.5f; }
+            }
+            else
+            {
+                // Запасной путь: длина по X/Z трансформа (у MTS провод тонкий по X/Z).
+                float hx = ax, hz = az;
+                if (hx >= hz && hx > 0.2f) { dir = src.right; halfLen = hx * 0.5f; }
+                else if (hz > 0.2f) { dir = src.forward; halfLen = hz * 0.5f; }
+                else return false;
+            }
 
             if (halfLen < 0.25f || dir.sqrMagnitude < 1e-4f) return false;
             dir.Normalize();
 
-            Vector3 center = t.position;
-            MeshRenderer mr = go.GetComponent<MeshRenderer>();
-            if (mr != null && mr.bounds.size.sqrMagnitude > 0.01f) center = mr.bounds.center;
-
+            Vector3 center = src.position;
             a = center - dir * halfLen;
             b = center + dir * halfLen;
             return true;
