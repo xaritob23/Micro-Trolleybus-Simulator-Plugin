@@ -1590,20 +1590,30 @@ namespace MTS_CustomTrolley
             // Логируем информацию о текстуре
             Logger.LogInfo($"[Texture] Загружена: {Path.GetFileName(path)}, размер={t.width}x{t.height}, формат={t.format}, mipmaps={t.mipmapCount}");
             
-            // Проверяем есть ли альфа-канал (выборочно, первые 1000 пикселей)
+            // Проверяем есть ли альфа-канал (проверяем всю текстуру с шагом)
             if (t.width > 0 && t.height > 0)
             {
                 bool hasAlpha = false;
-                Color[] pixels = t.GetPixels(0, 0, Mathf.Min(t.width, 100), Mathf.Min(t.height, 10));
-                foreach (Color c in pixels)
+                int alphaCount = 0;
+                int totalChecked = 0;
+                int stepX = Mathf.Max(1, t.width / 100);
+                int stepY = Mathf.Max(1, t.height / 100);
+                
+                for (int y = 0; y < t.height; y += stepY)
                 {
-                    if (c.a < 0.95f)
+                    for (int x = 0; x < t.width; x += stepX)
                     {
-                        hasAlpha = true;
-                        break;
+                        Color c = t.GetPixel(x, y);
+                        totalChecked++;
+                        if (c.a < 0.95f)
+                        {
+                            hasAlpha = true;
+                            alphaCount++;
+                        }
                     }
                 }
-                Logger.LogInfo($"[Texture] Альфа-канал: {(hasAlpha ? "ОБНАРУЖЕН (прозрачные пиксели есть)" : "не обнаружен (все пиксели непрозрачные)")}");
+                
+                Logger.LogInfo($"[Texture] Альфа-канал: {(hasAlpha ? $"ОБНАРУЖЕН ({alphaCount} прозрачных из {totalChecked} проверенных)" : "не обнаружен (все пиксели непрозрачные)")}");
             }
             
             return t;
