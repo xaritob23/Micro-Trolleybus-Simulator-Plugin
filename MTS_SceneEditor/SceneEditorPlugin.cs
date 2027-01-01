@@ -19,7 +19,9 @@ namespace MTS_SceneEditor
         Stop,
         WireSwitch,
         RouteWaypoint,
-        Spawn
+        Spawn,
+        Scatter,
+        Intersection
     }
 
     internal enum EditorTab
@@ -124,6 +126,21 @@ namespace MTS_SceneEditor
         private float _placeSlabWidth = 8f;
         private float _placeSlabLength = 20f;
         private string _placeSlabKind = "slab";
+
+        // Инструмент «Разбросать деревья» (#4): ЛКМ по земле сеет N деревьев в радиусе со случайным поворотом и масштабом.
+        private int _scatterCount = 12;
+        private float _scatterRadius = 12f;
+        private float _scatterMinScale = 0.8f;
+        private float _scatterMaxScale = 1.35f;
+        private bool _scatterUseNative = true;
+        private string _scatterNativeKey = "";
+
+        // Инструмент «Перекрёсток» (#1): клик по пересечению двух дорог ставит плиту-перекрёсток и сшивает бордюры.
+        private float _intersectionSize = 14f;
+        private float _intersectionPad = 1.2f;
+        private float _intersectionSlabHeight = 0.2f;
+        private bool _intersectionAutoDetect = true;
+        private bool _intersectionRemoveCurbs = true;
 
         // Камера редактора
         private float _camSpeed = 24f;
@@ -540,10 +557,12 @@ namespace MTS_SceneEditor
                     var rs = new RoadSlabData
                     {
                         id = SceneId.New("slab"),
-                        name = (_placeSlabKind == "ramp" ? "Рампа " : "Плита ") + (data.roadSlabs.Count + 1),
+                        name = (_placeSlabKind == "ramp" ? "Рампа " : (_placeSlabKind == "intersection" ? "Перекрёсток " : "Плита ")) + (data.roadSlabs.Count + 1),
                         kind = _placeSlabKind,
                         position = Vec3.FromUnity(p + Vector3.up * (_placeSlabKind == "ramp" ? 0f : 0.08f)),
-                        scale = new Vec3(_placeSlabWidth, _placeSlabKind == "ramp" ? 2.5f : 0.2f, _placeSlabLength)
+                        scale = _placeSlabKind == "intersection"
+                            ? new Vec3(Mathf.Max(4f, _intersectionSize), _intersectionSlabHeight, Mathf.Max(4f, _intersectionSize))
+                            : new Vec3(_placeSlabWidth, _placeSlabKind == "ramp" ? 2.5f : 0.2f, _placeSlabLength)
                     };
                     data.roadSlabs.Add(rs);
                     SelectEntity(EntityKind.RoadSlab, rs.id, data.roadSlabs.Count - 1);
@@ -713,6 +732,16 @@ namespace MTS_SceneEditor
                     SetStatus("Добавлена точка маршрута '" + rd.name + "' #" + rd.points.Count);
                     break;
                 }
+                case EditorTool.Scatter:
+                {
+                    ScatterTreesAt(data, p);
+                    break;
+                }
+                case EditorTool.Intersection:
+                {
+                    PlaceIntersectionAt(data, p);
+                    break;
+                }
                 case EditorTool.Spawn:
                 {
                     data.spawn.position = Vec3.FromUnity(p);
@@ -723,6 +752,150 @@ namespace MTS_SceneEditor
                     break;
                 }
             }
+        }
+
+        // «Разбросать деревья» (#4): N деревьев в радиусе вокруг клика со случайным yaw и масштабом.
+        private void ScatterTreesAt(SceneData data, Vector3 center)
+        {
+            if (data == null) return;
+            int n = Mathf.Clamp(_scatterCount, 1, 200);
+            float radius = Mathf.Max(1f, _scatterRadius);
+            float minS = Mathf.Max(0.1f, Mathf.Min(_scatterMinScale, _scatterMaxScale));
+            float maxS = Mathf.Max(minS, Mathf.Max(_scatterMinScale, _scatterMaxScale));
+            int placed = 0;
+
+            NativeTemplateInfo tpl = null;
+            if (_scatterUseNative)
+            {
+                string nativeKey = _scatterNativeKey;
+                if (!string.IsNullOrEmpty(nativeKey))
+                    tpl = _host.AvailableNativeModels.Find(x => x.key == nativeKey);
+            }
+
+            for (int i = 0; i < n; i++)
+            {
+                // Равномерное распределение по диску (sqrt(r) — без сгущения в центре)
+                float ang = UnityEngine.Random.Range(0f, Mathf.PI * 2f);
+                float r = Mathf.Sqrt(UnityEngine.Random.value) * radius;
+                Vector3 pos = center + new Vector3(Mathf.Cos(ang) * r, 0f, Mathf.Sin(ang) * r);
+                float yaw = UnityEngine.Random.Range(0f, 360f);
+                float sc = UnityEngine.Random.Range(minS, maxS);
+
+                var obj = new SceneObjectData
+                {
+                    id = SceneId.New("obj"),
+                    name = (tpl != null ? tpl.label : (_scatterUseNative ? "Дерево" : "Дерево")) + " " + (data.objects.Count + 1),
+                    kind = tpl != null ? "native" : "tree",
+                    position = Vec3.FromUnity(pos),
+                    rotation = new Vec3(0f, yaw, 0f),
+                    scale = tpl != null ? new Vec3(sc, sc, sc) : new Vec3(sc, sc, sc),
+                    modelPath = tpl != null ? tpl.key : "",
+                    colliderMode = (tpl != null ? "none" : "none"),
+                    color = new Col4(0.24f, 0.46f, 0.20f, 1f)
+                };
+                data.objects.Add(obj);
+                placed++;
+            }
+            _host.RebuildGeometryOnly(true);
+            SetStatus("Разбросано деревьев: " + placed + " (радиус " + radius.ToString("0.#") + " м)");
+        }
+
+        // «Перекрёсток» (#1): плита-перекрёсток в точке клика с подгонкой под пересекающиеся дороги.
+        private void PlaceIntersectionAt(SceneData data, Vector3 p)
+        {
+            if (data == null) return;
+            float size = Mathf.Max(4f, _intersectionSize);
+            float yaw = 0f;
+            Vector3 center = p;
+
+            // Автоопределение: ищем ближайшее пересечение двух RoadPath и берём их геометрию.
+            if (_intersectionAutoDetect)
+            {
+                Vector3 hitC; float hitYaw; RoadPathData a; RoadPathData b;
+                if (TryFindNearestRoadCrossing(data, p, 30f, out hitC, out hitYaw, out a, out b))
+                {
+                    center = hitC;
+                    yaw = hitYaw;
+                    // Ширина перекрёстка = максимум ширин двух дорог + запас
+                    float wMax = Mathf.Max(a != null ? a.width : 7.5f, b != null ? b.width : 7.5f);
+                    size = Mathf.Max(size, wMax + _intersectionPad * 2f);
+                }
+            }
+
+            var rs = new RoadSlabData
+            {
+                id = SceneId.New("slab"),
+                name = "Перекрёсток " + (data.roadSlabs.Count + 1),
+                kind = "intersection",
+                position = Vec3.FromUnity(new Vector3(center.x, center.y + 0.02f, center.z)),
+                rotation = new Vec3(0f, yaw, 0f),
+                scale = new Vec3(size, _intersectionSlabHeight, size)
+            };
+            data.roadSlabs.Add(rs);
+            SelectEntity(EntityKind.RoadSlab, rs.id, data.roadSlabs.Count - 1);
+            _host.RebuildGeometryOnly(true);
+            SetStatus("Поставлен перекрёсток " + size.ToString("0.#") + "×" + size.ToString("0.#") + " м" + (yaw != 0f ? " (поворот " + yaw.ToString("0") + "°)" : ""));
+        }
+
+        // Ищет ближайшее к клику пересечение двух дорог (XZ) и возвращает точку, направление и сами дороги.
+        private static bool TryFindNearestRoadCrossing(SceneData data, Vector3 click, float maxDist,
+            out Vector3 center, out float yawDeg, out RoadPathData roadA, out RoadPathData roadB)
+        {
+            center = click; yawDeg = 0f; roadA = null; roadB = null;
+            if (data == null || data.roadPaths == null || data.roadPaths.Count < 2) return false;
+
+            float bestD = maxDist;
+            bool found = false;
+            for (int i = 0; i < data.roadPaths.Count; i++)
+            {
+                RoadPathData a = data.roadPaths[i];
+                if (a == null || a.points == null || a.points.Count < 2) continue;
+                for (int j = i + 1; j < data.roadPaths.Count; j++)
+                {
+                    RoadPathData b = data.roadPaths[j];
+                    if (b == null || b.points == null || b.points.Count < 2) continue;
+                    // Грубое пересечение полилиний: перебираем сегменты
+                    for (int sa = 0; sa + 1 < a.points.Count; sa++)
+                    {
+                        Vector3 a0 = a.points[sa].ToUnity(), a1 = a.points[sa + 1].ToUnity();
+                        for (int sb = 0; sb + 1 < b.points.Count; sb++)
+                        {
+                            Vector3 b0 = b.points[sb].ToUnity(), b1 = b.points[sb + 1].ToUnity();
+                            Vector3 x;
+                            if (!SegmentIntersectXZ(a0, a1, b0, b1, out x)) continue;
+                            float d = Vector3.Distance(new Vector3(x.x, click.y, x.z), click);
+                            if (d < bestD)
+                            {
+                                bestD = d;
+                                center = new Vector3(x.x, Mathf.Max(a0.y, b0.y), x.z);
+                                Vector3 dir = (a1 - a0); dir.y = 0f;
+                                if (dir.sqrMagnitude > 1e-4f)
+                                {
+                                    dir.Normalize();
+                                    yawDeg = Mathf.Atan2(dir.x, dir.z) * Mathf.Rad2Deg;
+                                }
+                                roadA = a; roadB = b;
+                                found = true;
+                            }
+                        }
+                    }
+                }
+            }
+            return found;
+        }
+
+        private static bool SegmentIntersectXZ(Vector3 p1, Vector3 p2, Vector3 p3, Vector3 p4, out Vector3 result)
+        {
+            result = Vector3.zero;
+            float ax = p1.x, az = p1.z, bx = p2.x, bz = p2.z;
+            float cx = p3.x, cz = p3.z, dx = p4.x, dz = p4.z;
+            float den = (bx - ax) * (dz - cz) - (bz - az) * (dx - cx);
+            if (Mathf.Abs(den) < 1e-6f) return false;
+            float t = ((cx - ax) * (dz - cz) - (cz - az) * (dx - cx)) / den;
+            float u = ((cx - ax) * (bz - az) - (cz - az) * (bx - ax)) / den;
+            if (t < 0f || t > 1f || u < 0f || u > 1f) return false;
+            result = new Vector3(ax + t * (bx - ax), p1.y, az + t * (bz - az));
+            return true;
         }
 
         private void NavigateToTab(EditorTab next)
@@ -954,6 +1127,7 @@ namespace MTS_SceneEditor
             _selectedNative = (kind == EntityKind.NativeObject && _host != null)
                 ? _host.FindNativeByPath(_selOwnerId)
                 : null;
+            if (_host != null) _host.SetSelectedNativeTransform(_selectedNative);
             _numBuf.Clear();
             GUI.FocusControl(null);
             if (kind == EntityKind.RoadPath) _activeRoadId = _selOwnerId;
@@ -1862,8 +2036,11 @@ namespace MTS_SceneEditor
             if (ToolBtn(EditorTool.WireSwitch, "+ Стрелка (3 клика)")) StartSwitchWizard("", false);
             GUILayout.EndHorizontal();
             DrawToolRow(EditorTool.Object, "+ Из игры / OBJ", EditorTool.Stop, "+ Остановка");
+            DrawToolRow(EditorTool.RouteWaypoint, "+ Точка маршрута (ИИ)", EditorTool.Scatter, "🌲 Разбросать деревья");
             GUILayout.BeginHorizontal();
-            if (ToolBtn(EditorTool.RouteWaypoint, "+ Точка маршрута (ИИ)")) _tool = EditorTool.RouteWaypoint;
+            if (ToolBtn(EditorTool.Intersection, "+ Перекрёсток")) _tool = EditorTool.Intersection;
+            GUILayout.EndHorizontal();
+            GUILayout.BeginHorizontal();
             if (GUILayout.Button("⇄ Стрелка назад (2→1)", GUILayout.Height(28f))) StartSwitchWizard("", true);
             GUILayout.EndHorizontal();
 
@@ -1888,6 +2065,7 @@ namespace MTS_SceneEditor
                 GUILayout.BeginHorizontal();
                 if (SelectableChip("Плита", _placeSlabKind == "slab")) _placeSlabKind = "slab";
                 if (SelectableChip("Рампа", _placeSlabKind == "ramp")) _placeSlabKind = "ramp";
+                if (SelectableChip("Перекрёсток", _placeSlabKind == "intersection")) _placeSlabKind = "intersection";
                 GUILayout.EndHorizontal();
                 _placeSlabWidth = FloatSlider("Ширина", _placeSlabWidth, 2f, 40f);
                 _placeSlabLength = FloatSlider("Длина", _placeSlabLength, 2f, 60f);
@@ -1920,6 +2098,51 @@ namespace MTS_SceneEditor
                     SceneStorage.PushUndo(data);
                     cur.nodes.RemoveAt(cur.nodes.Count - 1);
                     _host.RebuildGeometryOnly(true);
+                }
+            }
+            else if (_tool == EditorTool.Scatter)
+            {
+                GUILayout.Label("Разброс деревьев по территории:", _headerStyle);
+                _scatterCount = Mathf.RoundToInt(FloatSlider("Количество", _scatterCount, 1f, 100f));
+                _scatterRadius = FloatSlider("Радиус (м)", _scatterRadius, 2f, 80f);
+                _scatterMinScale = FloatSlider("Мин. масштаб", _scatterMinScale, 0.3f, 2.5f);
+                _scatterMaxScale = FloatSlider("Макс. масштаб", _scatterMaxScale, 0.3f, 3.5f);
+                GUILayout.Label("Порода:", _headerStyle);
+                GUILayout.BeginHorizontal();
+                if (SelectableChip("Своё дерево", !_scatterUseNative)) _scatterUseNative = false;
+                if (SelectableChip("Модель из игры", _scatterUseNative)) _scatterUseNative = true;
+                GUILayout.EndHorizontal();
+                if (_scatterUseNative && data != null)
+                {
+                    // Список нативных деревьев (ёлка/дерево/тополь) — берём из доступных моделей.
+                    bool foundSel = false;
+                    GUILayout.BeginHorizontal();
+                    for (int i = 0; i < _host.AvailableNativeModels.Count; i++)
+                    {
+                        NativeTemplateInfo t = _host.AvailableNativeModels[i];
+                        if (!t.isVegetation) continue;
+                        if (SelectableChip(t.label, _scatterNativeKey == t.key)) _scatterNativeKey = t.key;
+                        if (_scatterNativeKey == t.key) foundSel = true;
+                    }
+                    GUILayout.EndHorizontal();
+                    if (!foundSel && _host.AvailableNativeModels.Count > 0)
+                        GUILayout.Label("Выберите дерево из списка (категория «Растительность»).", _subStyle);
+                }
+                GUILayout.Label("ЛКМ по земле — посеять деревья в радиусе.", _subStyle);
+            }
+            else if (_tool == EditorTool.Intersection)
+            {
+                GUILayout.Label("Перекрёсток дорог:", _headerStyle);
+                _intersectionSize = FloatSlider("Размер (м)", _intersectionSize, 4f, 40f);
+                _intersectionSlabHeight = FloatSlider("Толщина", _intersectionSlabHeight, 0.1f, 1f);
+                _intersectionPad = FloatSlider("Запас к ширине дорог", _intersectionPad, 0f, 4f);
+                _intersectionAutoDetect = GUILayout.Toggle(_intersectionAutoDetect, "Авто-привязка к ближайшему пересечению дорог");
+                GUILayout.Label("ЛКМ по месту пересечения дорог — поставить плиту-перекрёсток.", _subStyle);
+                if (data != null && data.roadPaths.Count >= 2 && GUILayout.Button("⚡ Найти все пересечения дорог и поставить перекрёстки"))
+                {
+                    SceneStorage.PushUndo(data);
+                    int made = CreateIntersectionsAllRoads(data);
+                    SetStatus(made > 0 ? ("Создано перекрёстков: " + made) : "Пересечений дорог не найдено.");
                 }
             }
             else if (_tool == EditorTool.Object)
@@ -2303,6 +2526,12 @@ namespace MTS_SceneEditor
             GUILayout.EndHorizontal();
             if (GUILayout.Button("⚡ Сгенерировать КС над дорогой")) GenerateWiresFromRoad(data, rp);
             if (GUILayout.Button("⚡ Сгенерировать маршрут (ИИ)")) GenerateRouteFromRoad(data, rp);
+            if (GUILayout.Button("✚ Поставить перекрёстки в местах пересечений этой дороги"))
+            {
+                SceneStorage.PushUndo(data);
+                int made = CreateIntersectionsForRoad(data, rp);
+                SetStatus(made > 0 ? ("Создано перекрёстков: " + made) : "Пересечений с другими дорогами не найдено.");
+            }
             if (rp.points.Count > 0 && GUILayout.Button("Убрать последнюю точку (" + rp.points.Count + ")"))
             {
                 SceneStorage.PushUndo(data);
@@ -2314,7 +2543,7 @@ namespace MTS_SceneEditor
         private void DrawRoadSlabInspector(SceneData data, RoadSlabData rs)
         {
             if (rs == null) return;
-            GUILayout.Label("Плита / Рампа: " + rs.name, _headerStyle);
+            GUILayout.Label((rs.kind == "intersection" ? "Перекрёсток: " : "Плита / Рампа: ") + rs.name, _headerStyle);
             rs.name = TextRow("Имя:", rs.name);
             rs.position = Vec3Row("Pos", rs.position);
             rs.rotation = Vec3Row("Rot", rs.rotation);
@@ -2335,6 +2564,127 @@ namespace MTS_SceneEditor
             }
             if (GUILayout.Button("Удалить")) DeleteSelected();
             GUILayout.EndHorizontal();
+        }
+
+        // Авто-детект пересечений RoadPath: для каждой пары дорог находит точки пересечения XZ
+        // и ставит плиту-перекрёсток (kind = "intersection") по направлению первой дороги.
+        private int CreateIntersectionsForRoad(SceneData data, RoadPathData target)
+        {
+            if (data == null || target == null || data.roadPaths == null) return 0;
+            var made = new List<RoadSlabData>();
+            for (int i = 0; i < data.roadPaths.Count; i++)
+            {
+                RoadPathData a = data.roadPaths[i];
+                if (a == null || a == target || a.points == null || a.points.Count < 2) continue;
+                if (target.points == null || target.points.Count < 2) continue;
+                for (int sa = 0; sa + 1 < a.points.Count; sa++)
+                {
+                    Vector3 a0 = a.points[sa].ToUnity(), a1 = a.points[sa + 1].ToUnity();
+                    for (int sb = 0; sb + 1 < target.points.Count; sb++)
+                    {
+                        Vector3 b0 = target.points[sb].ToUnity(), b1 = target.points[sb + 1].ToUnity();
+                        Vector3 x;
+                        if (!SegmentIntersectXZ(a0, a1, b0, b1, out x)) continue;
+                        float wMax = Mathf.Max(a.width, target.width);
+                        float size = wMax + _intersectionPad * 2f;
+                        // Пропускаем дубли: уже есть перекрёсток в пределах 2 м
+                        bool dup = false;
+                        for (int k = 0; k < data.roadSlabs.Count; k++)
+                        {
+                            RoadSlabData rs = data.roadSlabs[k];
+                            if (rs == null || rs.kind != "intersection") continue;
+                            Vector3 rp = rs.position.ToUnity();
+                            if ((rp.x - x.x) * (rp.x - x.x) + (rp.z - x.z) * (rp.z - x.z) < 4f) { dup = true; break; }
+                        }
+                        if (dup) continue;
+                        Vector3 dir = (a1 - a0); dir.y = 0f;
+                        float yaw = 0f;
+                        if (dir.sqrMagnitude > 1e-4f)
+                        {
+                            dir.Normalize();
+                            yaw = Mathf.Atan2(dir.x, dir.z) * Mathf.Rad2Deg;
+                        }
+                        var nrs = new RoadSlabData
+                        {
+                            id = SceneId.New("slab"),
+                            name = "Перекрёсток " + (data.roadSlabs.Count + 1),
+                            kind = "intersection",
+                            position = Vec3.FromUnity(new Vector3(x.x, Mathf.Max(a0.y, b0.y) + 0.02f, x.z)),
+                            rotation = new Vec3(0f, yaw, 0f),
+                            scale = new Vec3(size, _intersectionSlabHeight, size)
+                        };
+                        data.roadSlabs.Add(nrs);
+                        made.Add(nrs);
+                    }
+                }
+            }
+            if (made.Count > 0)
+            {
+                _host.RebuildGeometryOnly(true);
+                SelectEntity(EntityKind.RoadSlab, made[0].id, data.roadSlabs.IndexOf(made[0]));
+            }
+            return made.Count;
+        }
+
+        private int CreateIntersectionsAllRoads(SceneData data)
+        {
+            if (data == null || data.roadPaths == null || data.roadPaths.Count < 2) return 0;
+            var made = new List<RoadSlabData>();
+            for (int i = 0; i < data.roadPaths.Count; i++)
+            {
+                RoadPathData a = data.roadPaths[i];
+                if (a == null || a.points == null || a.points.Count < 2) continue;
+                for (int j = i + 1; j < data.roadPaths.Count; j++)
+                {
+                    RoadPathData b = data.roadPaths[j];
+                    if (b == null || b.points == null || b.points.Count < 2) continue;
+                    for (int sa = 0; sa + 1 < a.points.Count; sa++)
+                    {
+                        Vector3 a0 = a.points[sa].ToUnity(), a1 = a.points[sa + 1].ToUnity();
+                        for (int sb = 0; sb + 1 < b.points.Count; sb++)
+                        {
+                            Vector3 b0 = b.points[sb].ToUnity(), b1 = b.points[sb + 1].ToUnity();
+                            Vector3 x;
+                            if (!SegmentIntersectXZ(a0, a1, b0, b1, out x)) continue;
+                            bool dup = false;
+                            for (int k = 0; k < data.roadSlabs.Count; k++)
+                            {
+                                RoadSlabData rs = data.roadSlabs[k];
+                                if (rs == null || rs.kind != "intersection") continue;
+                                Vector3 rp = rs.position.ToUnity();
+                                if ((rp.x - x.x) * (rp.x - x.x) + (rp.z - x.z) * (rp.z - x.z) < 4f) { dup = true; break; }
+                            }
+                            if (dup) continue;
+                            float wMax = Mathf.Max(a.width, b.width);
+                            float size = wMax + _intersectionPad * 2f;
+                            Vector3 dir = (a1 - a0); dir.y = 0f;
+                            float yaw = 0f;
+                            if (dir.sqrMagnitude > 1e-4f)
+                            {
+                                dir.Normalize();
+                                yaw = Mathf.Atan2(dir.x, dir.z) * Mathf.Rad2Deg;
+                            }
+                            var nrs = new RoadSlabData
+                            {
+                                id = SceneId.New("slab"),
+                                name = "Перекрёсток " + (data.roadSlabs.Count + 1),
+                                kind = "intersection",
+                                position = Vec3.FromUnity(new Vector3(x.x, Mathf.Max(a0.y, b0.y) + 0.02f, x.z)),
+                                rotation = new Vec3(0f, yaw, 0f),
+                                scale = new Vec3(size, _intersectionSlabHeight, size)
+                            };
+                            data.roadSlabs.Add(nrs);
+                            made.Add(nrs);
+                        }
+                    }
+                }
+            }
+            if (made.Count > 0)
+            {
+                _host.RebuildGeometryOnly(true);
+                SelectEntity(EntityKind.RoadSlab, made[0].id, data.roadSlabs.IndexOf(made[0]));
+            }
+            return made.Count;
         }
 
         private void DrawWireInspector(SceneData data, WirePathData wp)

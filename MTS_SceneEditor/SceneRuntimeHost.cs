@@ -106,6 +106,10 @@ namespace MTS_SceneEditor
         private Component _switcherComp;
         private Component _spawnerRemoverComp;
         private readonly List<Component> _allSpawnerRemovers = new List<Component>();
+        // Кнопки «Удалить» окна SpawnerRemover (PC + Mobile): после Destroy() троллейбуса штатный
+        // RemoveTroll() ломается (SwitchBack/UpdateTrollsList спотыкаются о мёртвую ссылку), поэтому
+        // onClick перепривязываем через UnityEvent (без ссылки на UnityEngine.UI.dll).
+        private readonly List<Component> _spawnerRemoveButtons = new List<Component>();
         private Component _speedometersComp;
         private Component _pauseMenuComp;
         private Component _noCamFixerComp;
@@ -315,6 +319,20 @@ namespace MTS_SceneEditor
             snap = default(GizmoSnapshot);
             if (ActiveSceneData == null || kind == EntityKind.None || kind == EntityKind.Ground) return false;
 
+            if (kind == EntityKind.NativeObject)
+            {
+                Transform nt = _selectedNativeTransform != null
+                    ? _selectedNativeTransform
+                    : FindNativeByPath(ownerId);
+                if (nt == null) return false;
+                snap.position = nt.position;
+                snap.eulerAngles = nt.eulerAngles;
+                snap.scale = nt.localScale;
+                snap.allowRotate = true;
+                snap.allowScale = false;
+                snap.allowAllAxis = true;
+                return true;
+            }
             if (kind == EntityKind.SceneObject)
             {
                 SceneObjectData obj = ActiveSceneData.objects.Find(x => x.id == ownerId);
@@ -463,6 +481,19 @@ namespace MTS_SceneEditor
                 return;
             }
 
+            if (kind == EntityKind.NativeObject)
+            {
+                Transform nt = _selectedNativeTransform != null
+                    ? _selectedNativeTransform
+                    : FindNativeByPath(ownerId);
+                if (nt != null)
+                {
+                    nt.position = snap.position;
+                    nt.eulerAngles = snap.eulerAngles;
+                }
+                return;
+            }
+
             GameObject go;
             if (_liveEntityObjects.TryGetValue(EntityKey(kind, ownerId), out go) && go != null)
             {
@@ -471,6 +502,12 @@ namespace MTS_SceneEditor
                 if (kind == EntityKind.SceneObject || kind == EntityKind.RoadSlab)
                 {
                     go.transform.localScale = snap.scale;
+                }
+                // Нативные модели (SceneObjectData.kind == "native") — дёргаем также все дочерние
+                // рендереры/коллайдеры, чтобы объект не «залипал» из-за запечённой статики/родителя.
+                if (kind == EntityKind.SceneObject)
+                {
+                    RefreshNativeInstanceTransform(ownerId, go);
                 }
             }
 
@@ -490,6 +527,20 @@ namespace MTS_SceneEditor
             if (ActiveSceneData == null) return;
             bool needRebuild = false;
 
+            if (kind == EntityKind.NativeObject)
+            {
+                Transform nt = _selectedNativeTransform != null
+                    ? _selectedNativeTransform
+                    : FindNativeByPath(ownerId);
+                if (nt != null)
+                {
+                    nt.position = snap.position;
+                    nt.eulerAngles = snap.eulerAngles;
+                    ClearStaticRecursive(nt.gameObject);
+                }
+                Physics.SyncTransforms();
+                return;
+            }
             if (kind == EntityKind.SceneObject)
             {
                 SceneObjectData obj = ActiveSceneData.objects.Find(x => x.id == ownerId);
@@ -499,6 +550,15 @@ namespace MTS_SceneEditor
                     obj.rotation = Vec3.FromUnity(snap.eulerAngles);
                     obj.scale = Vec3.FromUnity(snap.scale);
                     needRebuild = (obj.kind == "tree" || obj.kind == "pole" || obj.kind == "lightpost");
+                    // Нативная модель: не пересобираем всю сцену (это моргание), а обновляем живой инстанс
+                    if (obj.kind == "native")
+                    {
+                        GameObject liveGo;
+                        if (_liveEntityObjects.TryGetValue(EntityKey(EntityKind.SceneObject, ownerId), out liveGo) && liveGo != null)
+                        {
+                            RefreshNativeInstanceTransform(ownerId, liveGo);
+                        }
+                    }
                 }
             }
             else if (kind == EntityKind.RoadSlab)
@@ -580,6 +640,37 @@ namespace MTS_SceneEditor
         private static string EntityKey(EntityKind kind, string ownerId)
         {
             return ((int)kind) + ":" + (ownerId ?? "");
+        }
+
+        // Нативная модель, выбранная в инспекторе как NativeObject (клик по родному мешу сцены).
+        private Transform _selectedNativeTransform;
+        public void SetSelectedNativeTransform(Transform t)
+        {
+            _selectedNativeTransform = t;
+        }
+
+        // Синхронизирует живой инстанс нативной модели с SceneObjectData (позиция/поворот/масштаб)
+        // и снимает запечённую статику, иначе Unity не пересчитывает трансформ/батчинг и модель «стоит».
+        private void RefreshNativeInstanceTransform(string ownerId, GameObject liveGo)
+        {
+            if (liveGo == null || ActiveSceneData == null) return;
+            SceneObjectData obj = ActiveSceneData.objects.Find(x => x.id == ownerId);
+            if (obj == null) return;
+            liveGo.transform.position = obj.position.ToUnity();
+            liveGo.transform.eulerAngles = obj.rotation.ToUnity();
+            liveGo.transform.localScale = obj.scale.ToUnity();
+            ClearStaticRecursive(liveGo);
+            Physics.SyncTransforms();
+        }
+
+        private static void ClearStaticRecursive(GameObject root)
+        {
+            if (root == null) return;
+            Transform[] allT = root.GetComponentsInChildren<Transform>(true);
+            for (int i = 0; i < allT.Length; i++)
+            {
+                if (allT[i] != null) allT[i].gameObject.isStatic = false;
+            }
         }
 
         public void SetEditMode(bool editMode)
@@ -677,6 +768,7 @@ namespace MTS_SceneEditor
 
                 if (_switcherComp is Behaviour sw) sw.enabled = true;
                 SyncNativeManagersWithPlayerTroll();
+                PatchSpawnerRemoveButtons();
                 if (PlayerTrollRoot != null)
                 {
                     EnablePrimaryTrollCamera(PlayerTrollRoot, PlayerTrollComp);
@@ -1059,6 +1151,7 @@ namespace MTS_SceneEditor
             }
             if (_inGameUiObj == null) _inGameUiObj = GameObject.Find("Canvas/UI");
 
+            PatchSpawnerRemoveButtons();
             _log("[Host] Refs: spawner=" + (_spawnerRemoverComp != null)
                 + ", switcher=" + (_switcherComp != null)
                 + ", pause=" + (_pauseMenuComp != null)
@@ -1236,20 +1329,26 @@ namespace MTS_SceneEditor
                 HarvestCleanestChild(vegRoot.transform.Find("Topol"), "topol", "Растительность", true, "_NSK 0.8");
             }
 
-            // Светофор из Game/TrafficLights
+            // Светофор из Game/TrafficLights: берём ВЕСЬ узел (стойка stolb + консоль + корпус + все секции
+            // svetofor1/svetofor2), а не один самый «лёгкий» дочерний меш — иначе на карте оставались
+            // только чёрные коробки без столба и кронштейна.
             GameObject tlRoot = GameObject.Find("Game/TrafficLights");
             if (tlRoot != null && tlRoot.transform.childCount > 0)
             {
                 Transform grp = tlRoot.transform.GetChild(0);
                 GameObject bestTl = null;
-                int bestVerts = int.MaxValue;
+                int bestVerts = -1;
+                bool bestNamed = false;
                 for (int i = 0; i < grp.childCount; i++)
                 {
                     Transform cand = grp.GetChild(i);
                     int sumV = CountMeshVerts(cand.gameObject);
-                    if (sumV > 0 && sumV < bestVerts)
+                    bool named = cand.name.ToLowerInvariant() == "svetofor" && !cand.name.EndsWith("1") && !cand.name.EndsWith("2");
+                    // Предпочитаем узел с именем "svetofor" (полная сборка), иначе — самый «тяжёлый» меш.
+                    if (sumV > 0 && (named && !bestNamed || (named == bestNamed && sumV > bestVerts)))
                     {
                         bestVerts = sumV;
+                        bestNamed = named;
                         bestTl = cand.gameObject;
                     }
                 }
@@ -1587,13 +1686,33 @@ namespace MTS_SceneEditor
                     }
                 }
 
+                // У светофора дочерний svetofor2 ссылается на склеенный меш всей сцены (Combined Mesh,
+                // ~64k вершин) — удаляем такие рендереры, чтобы модель не тянула за собой весь город.
+                if (kl == "svetofor")
+                {
+                    MeshFilter[] cmf = clone.GetComponentsInChildren<MeshFilter>(true);
+                    for (int i = 0; i < cmf.Length; i++)
+                    {
+                        if (cmf[i] == null || cmf[i].sharedMesh == null) continue;
+                        string mn = cmf[i].sharedMesh.name ?? "";
+                        if (mn.IndexOf("Combined", StringComparison.OrdinalIgnoreCase) >= 0
+                            || cmf[i].sharedMesh.vertexCount > 30000)
+                        {
+                            UObject.DestroyImmediate(cmf[i].gameObject);
+                        }
+                    }
+                }
+
                 // Сбрасываем флаги статики и убираем игровые скрипты / LODGroup / коллайдеры / физику / звуки
+                bool isSvetoforKey = kl == "svetofor";
                 Transform[] allT = clone.GetComponentsInChildren<Transform>(true);
                 for (int i = 0; i < allT.Length; i++)
                 {
                     allT[i].gameObject.isStatic = false;
                     allT[i].gameObject.layer = 0;
-                    allT[i].gameObject.SetActive(true);
+                    // У светофора сохраняем родное состояние линз (red/yellow включены, green выключен):
+                    // иначе после размещения горят все три секции сразу.
+                    if (!isSvetoforKey || allT[i] == clone.transform) allT[i].gameObject.SetActive(true);
                 }
                 MonoBehaviour[] mbs = clone.GetComponentsInChildren<MonoBehaviour>(true);
                 for (int i = 0; i < mbs.Length; i++)
@@ -3935,6 +4054,214 @@ namespace MTS_SceneEditor
             }
         }
 
+        // Пере-привязывает кнопки «Удалить» окна SpawnerRemover (Remove) к нашему безопасному обработчику,
+        // потому что штатный RemoveTroll() в игре падает после первого же удаления (SwitchBack с пустым списком).
+        // Вызывается при входе в игровой режим и при открытии окна SpawnerRemover.
+        public void PatchSpawnerRemoveButtons()
+        {
+            if (!IsInCustomScene) return;
+            List<Component> spawners = FindAllByTypeName("SpawnerRemover");
+            Type buttonType = FindTypeByName("UnityEngine.UI.Button");
+            if (buttonType == null) buttonType = FindTypeByName("Button");
+            if (buttonType == null) { _log("[Spawner] Тип Button не найден."); return; }
+            int patched = 0;
+            for (int s = 0; s < spawners.Count; s++)
+            {
+                Component sr = spawners[s];
+                if (sr == null) continue;
+                Component[] btns = sr.transform.GetComponentsInChildren(buttonType, true) as Component[];
+                if (btns == null) continue;
+                for (int b = 0; b < btns.Length; b++)
+                {
+                    Component btn = btns[b];
+                    if (btn == null) continue;
+                    string nm = btn.name.ToLowerInvariant();
+                    if (nm != "remove") continue;
+                    if (_spawnerRemoveButtons.Contains(btn)) continue;
+                    _spawnerRemoveButtons.Add(btn);
+                    object onClick = GetMemberValue<object>(btn, "onClick");
+                    if (onClick == null) continue;
+                    try
+                    {
+                        InvokeMethod(onClick, "RemoveAllListeners");
+                        AddRuntimeClick(onClick, sr);
+                        patched++;
+                    }
+                    catch (Exception ex) { _log("[Spawner] onClick: " + ex.Message); }
+                }
+            }
+            _log("[Spawner] Переназначены кнопки Remove: " + patched);
+        }
+
+        // Добавляет runtime-обработчик в onClick кнопки через рефлексию (UnityAction — из CoreModule,
+        // сама кнопка — из UnityEngine.UI, ссылку на который проект не подключает).
+        private void AddRuntimeClick(object onClick, Component spawner)
+        {
+            if (onClick == null) return;
+            MethodInfo addListener = null;
+            MethodInfo[] ms = onClick.GetType().GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            for (int i = 0; i < ms.Length; i++)
+            {
+                if (ms[i].Name != "AddListener") continue;
+                ParameterInfo[] ps = ms[i].GetParameters();
+                if (ps.Length == 1 && ps[0].ParameterType == typeof(UnityEngine.Events.UnityAction))
+                {
+                    addListener = ms[i];
+                    break;
+                }
+            }
+            if (addListener == null) return;
+            UnityEngine.Events.UnityAction action = delegate { SafeRemoveCurrentTrolleybus(spawner); };
+            addListener.Invoke(onClick, new object[] { action });
+        }
+
+        // Безопасное удаление текущего троллейбуса из окна SpawnerRemover (без SwitchBack с пустым списком).
+        private void SafeRemoveCurrentTrolleybus(Component spawner)
+        {
+            if (spawner == null) return;
+            try
+            {
+                // Определяем удаляемый троллейбус так же, как штатный RemoveTroll():
+                // prefabToSpawn.spawnedObject, иначе текущий из switcher.
+                GameObject target = GetMemberValue<GameObject>(spawner, "spawnedObject");
+                Component switcher = GetMemberValue<Component>(spawner, "switcher");
+                if (switcher == null) switcher = _switcherComp;
+
+                Component victimComp = null;
+                GameObject victimRoot = null;
+
+                if (target != null)
+                {
+                    victimRoot = target;
+                    victimComp = GetComponentInChildrenByTypeName(target, "Trolleybus");
+                }
+                if (victimComp == null && switcher != null)
+                {
+                    // Берём текущий из Switcher.trolls[currentTroll]
+                    Array trolls = GetMemberValue<Array>(switcher, "trolls");
+                    int cur = GetMemberValue<int>(switcher, "currentTroll");
+                    if (trolls != null && cur >= 0 && cur < trolls.Length)
+                    {
+                        victimComp = trolls.GetValue(cur) as Component;
+                        if (victimComp != null) victimRoot = victimComp.gameObject;
+                    }
+                }
+
+                if (victimRoot == null) { _log("[Spawner] Удаление: троллейбус не найден."); return; }
+
+                // Убираем из всех списков ДО Destroy, чтобы Switch/UpdateTrollsList не споткнулись об убитый объект.
+                RemoveFromSwitcherTrolls(switcher, victimComp, victimRoot);
+                ClearSpawnerRefs(spawner, victimRoot);
+
+                UObject.Destroy(victimRoot);
+
+                // Чистим осиротевшие ссылки у всех Switcher/Speedometer'ов и пересобираем список.
+                if (_switcherComp != null && !ReferenceEquals(_switcherComp, switcher))
+                    CleanupSwitcherAfterRemoval(_switcherComp);
+                CleanupSwitcherAfterRemoval(switcher);
+                if (_speedometersComp != null)
+                {
+                    try { InvokeMethod(_speedometersComp, "SwitchSpeedometer"); } catch { }
+                }
+                // Если удалили наш PlayerTroll — выбираем другой троллейбус, если он есть
+                if (victimRoot == PlayerTrollRoot)
+                {
+                    PlayerTrollRoot = null;
+                    PlayerTrollComp = null;
+                    RepairTrollsAndSwitcher(true);
+                }
+                _log("[Spawner] Удалён троллейбус: " + victimRoot.name);
+            }
+            catch (Exception ex)
+            {
+                _log("[Spawner] SafeRemoveCurrentTrolleybus: " + ex.Message);
+            }
+        }
+
+        private static Component GetComponentInChildrenByTypeName(GameObject root, string typeName)
+        {
+            if (root == null) return null;
+            Type t = FindTypeByName(typeName);
+            if (t == null) return null;
+            return root.GetComponentInChildren(t, true);
+        }
+
+        private void RemoveFromSwitcherTrolls(Component switcher, Component victimComp, GameObject victimRoot)
+        {
+            if (switcher == null) return;
+            try
+            {
+                // Поле Switcher.trolls — массив (Trolleybus[]): RemoveAt не работает, пересобираем массив.
+                Array arr = GetMemberValue<Array>(switcher, "trolls");
+                if (arr == null) return;
+                Type elem = arr.GetType().GetElementType();
+                var keep = new List<object>();
+                for (int i = 0; i < arr.Length; i++)
+                {
+                    object item = arr.GetValue(i);
+                    Component c = item as Component;
+                    bool same = ReferenceEquals(item, victimComp)
+                        || (c != null && c.gameObject == victimRoot)
+                        || ReferenceEquals(item, victimRoot);
+                    if (!same && item != null) keep.Add(item);
+                }
+                if (elem != null)
+                {
+                    Array rebuilt = Array.CreateInstance(elem, keep.Count);
+                    for (int i = 0; i < keep.Count; i++) rebuilt.SetValue(keep[i], i);
+                    SetMemberValue(switcher, "trolls", rebuilt);
+                }
+                int cur = GetMemberValue<int>(switcher, "currentTroll");
+                int newCur = keep.Count == 0 ? 0 : Mathf.Max(0, Mathf.Min(cur, keep.Count - 1));
+                SetMemberValue(switcher, "currentTroll", newCur);
+            }
+            catch (Exception ex)
+            {
+                _log("[Spawner] RemoveFromSwitcherTrolls: " + ex.Message);
+            }
+        }
+
+        private void ClearSpawnerRefs(Component spawner, GameObject victimRoot)
+        {
+            if (spawner == null) return;
+            try
+            {
+                GameObject spawned = GetMemberValue<GameObject>(spawner, "spawnedObject");
+                if (spawned != null && spawned == victimRoot)
+                    SetMemberValue(spawner, "spawnedObject", null);
+            }
+            catch { }
+        }
+
+        private void CleanupSwitcherAfterRemoval(Component switcher)
+        {
+            if (switcher == null) return;
+            try
+            {
+                Array trolls = GetMemberValue<Array>(switcher, "trolls");
+                if (trolls != null)
+                {
+                    // Уже должны быть удалены в RemoveFromSwitcherTrolls, но если это другой экземпляр — воспользуемся UpdateTrollsList.
+                }
+                InvokeMethod(switcher, "UpdateTrollsList");
+                Array after = GetMemberValue<Array>(switcher, "trolls");
+                int cur = GetMemberValue<int>(switcher, "currentTroll");
+                int len = after != null ? after.Length : 0;
+                if (len > 0 && (cur < 0 || cur >= len)) SetMemberValue(switcher, "currentTroll", 0);
+                // activeControl остаётся только у текущего
+                for (int i = 0; i < len; i++)
+                {
+                    Component tc = after.GetValue(i) as Component;
+                    if (tc == null) continue;
+                    SetMemberValue(tc, "activeControl", !IsEditMode && i == cur);
+                }
+            }
+            catch (Exception ex)
+            {
+                _log("[Spawner] CleanupSwitcherAfterRemoval: " + ex.Message);
+            }
+        }
+
         private void SyncNativeManagersWithPlayerTroll()
         {
             if (ActiveSceneData != null)
@@ -5037,6 +5364,8 @@ namespace MTS_SceneEditor
             }
         }
 
+
+
         private static void InvokeMethod(object target, string methodName)
         {
             if (target == null) return;
@@ -5049,4 +5378,5 @@ namespace MTS_SceneEditor
             if (mi != null) mi.Invoke(target, null);
         }
     }
+
 }
